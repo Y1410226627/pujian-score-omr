@@ -3,7 +3,7 @@
 # 做什么：
 #   1. 找一个「标准 CPython」（不能是 3.13t 自由线程版——opencv/torch 没有对应 wheel）；
 #   2. 在 ASCII 路径（默认 D:\pujian-audio\venv）建独立虚拟环境；
-#   3. 安装 muscriptor 与 huggingface_hub；
+#   3. 安装 muscriptor、huggingface_hub、librosa、mido（后两者用于自动校准时间轴/速度）；
 #   4. 把 PUJIAN_AUDIO_PYTHON 写入用户环境变量；
 #   5. 打印 HuggingFace 授权步骤（模型是 gated，必须用户本人接受条款）。
 #
@@ -81,8 +81,9 @@ $venvPy = Join-Path $venv "Scripts\python.exe"
 Write-Host "升级 pip…"
 & $venvPy -m pip install --upgrade pip
 
-Write-Host "安装 muscriptor 与 huggingface_hub（首次约 2–4 GB，取决于 torch）…"
-$pipArgs = @("-m", "pip", "install", "--no-cache-dir", "muscriptor==0.4.0", "huggingface_hub[cli]")
+Write-Host "安装 muscriptor、huggingface_hub 与自动校准依赖（首次约 2–4 GB，取决于 torch）…"
+$pipArgs = @("-m", "pip", "install", "--no-cache-dir",
+    "muscriptor==0.4.0", "huggingface_hub[cli]", "librosa", "mido")
 if ($IndexUrl) { $pipArgs += @("-i", $IndexUrl) }
 & $venvPy @pipArgs
 if ($LASTEXITCODE -ne 0) {

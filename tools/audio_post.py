@@ -1,0 +1,342 @@
+"""听歌制谱的后处理：自动时间对齐与速度修正（在音频环境里运行）。
+
+为什么单独放一个脚本：
+  · 主服务（serve.py）只依赖标准库；torch/librosa/mido 只装在音频环境；
+  · 本脚本失败不影响转写结果：audio_score 会记录警告并保留原始 MIDI。
+
+用法：
+  python tools/audio_post.py tempo  <normalized.wav>
+  python tools/audio_post.py refine <normalized.wav> <score.mid> [--bpm 147.7]
+
+输出：一行 JSON（最后一行），供 audio_score 解析。
+  tempo:  {"ok": true, "bpm": 147.7}
+  refine: {"ok": true, "alignmentSeconds": -0.325, "tempoFixed": true,
+           "bpm": 147.7, "notes": 324, "polyphonic": 3, "clamped": 0}
+
+算法：
+  1. 用谱通量（spectral flux）算音频起音包络；
+  2. 把 MIDI 的音符起点当成脉冲串，在 ±0.8 秒内找让包络平均能量最大的整体位移；
+  3. 位移只在置信度足够（≥ 0.02 秒且明显优于不移位）时应用；
+  4. 如果引擎没检测到节拍（MIDI 是 120 BPM 占位、没有拍号）而本脚本测到了速度，
+     就把速度改成测到的值，并把所有事件按秒重排（音画同步不变）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+try:
+    import librosa
+    import mido
+    import soundfile as sf
+    import torch
+    import torchaudio
+except Exception as error:  # noqa: BLE001 - 缺依赖时优雅跳过
+    print(json.dumps({"ok": False, "skipped": "缺少后处理依赖：{!r}".format(error)}, ensure_ascii=False))
+    raise SystemExit(0)
+
+FPS = 22050 / 256
+MAX_SHIFT = 0.8
+
+
+# ---------------------------------------------------------------------------
+# 音频分析
+# ---------------------------------------------------------------------------
+
+def load_mono(path: Path, sr: int) -> np.ndarray:
+    wave, source_sr = sf.read(str(path), dtype="float32", always_2d=True)
+    mono = torch.tensor(wave.mean(axis=1))
+    if source_sr != sr:
+        mono = torchaudio.functional.resample(mono, source_sr, sr)
+    return mono.numpy()
+
+
+def onset_envelope(path: Path) -> np.ndarray:
+    """22.05kHz 谱通量包络，归一化到 [0,1]。"""
+    mono = torch.tensor(load_mono(path, 22050))
+    spectrum = torch.stft(
+        mono, n_fft=1024, hop_length=256, window=torch.hann_window(1024), return_complex=True,
+    ).abs()
+    logmag = torch.log1p(spectrum)
+    flux = torch.relu(logmag[:, 1:] - logmag[:, :-1]).sum(dim=0).numpy()
+    flux = np.convolve(flux, np.ones(3) / 3.0, mode="same")
+    peak = float(flux.max()) if len(flux) else 0.0
+    return flux / peak if peak > 0 else flux
+
+
+def estimate_bpm(path: Path) -> float:
+    mono, sr = librosa.load(str(path), sr=22050, mono=True)
+    onset = librosa.onset.onset_strength(y=mono, sr=sr, hop_length=256)
+    tempo = librosa.feature.tempo(onset_envelope=onset, sr=sr, hop_length=256, aggregate=np.median)
+    return round(float(np.atleast_1d(tempo)[0]), 2)
+
+
+def estimate_shift(onsets: list[float], envelope: np.ndarray):
+    """返回 (shift 秒, 是否置信)。"""
+    if not onsets or not len(envelope):
+        return 0.0, False
+    frames = np.round(np.asarray(onsets) * FPS).astype(int)
+    scores = {}
+    for step in range(-int(MAX_SHIFT * FPS), int(MAX_SHIFT * FPS) + 1):
+        shifted = frames + step
+        valid = (shifted >= 0) & (shifted < len(envelope))
+        if valid.any():
+            scores[step] = float(envelope[shifted[valid]].mean())
+    if not scores:
+        return 0.0, False
+    best_step = max(scores, key=scores.get)
+    zero = scores.get(0, 0.0)
+    best = scores[best_step]
+    shift = best_step / FPS
+    confident = abs(shift) >= 0.02 and best > zero * 1.15 and best > 0.002
+    return round(shift, 4), confident
+
+
+# ---------------------------------------------------------------------------
+# MIDI 时间换算
+# ---------------------------------------------------------------------------
+
+def tempo_map(mid: mido.MidiFile):
+    """[(tick, tempo_us_per_beat)]，按 tick 升序。"""
+    events = []
+    for track in mid.tracks:
+        tick = 0
+        for message in track:
+            tick += message.time
+            if message.type == "set_tempo":
+                events.append((tick, message.tempo))
+    if not events:
+        events = [(0, 500000)]
+    events.sort(key=lambda item: item[0])
+    if events[0][0] != 0:
+        events.insert(0, (0, 500000))
+    return events
+
+
+def tick_to_seconds(tick: float, tpb: int, tempos) -> float:
+    seconds = 0.0
+    previous_tick = 0
+    previous_tempo = tempos[0][1]
+    for change_tick, tempo in tempos:
+        if change_tick <= previous_tick:
+            previous_tempo = tempo
+            continue
+        if tick <= change_tick:
+            break
+        seconds += mido.tick2second(change_tick - previous_tick, tpb, previous_tempo)
+        previous_tick = change_tick
+        previous_tempo = tempo
+    return seconds + mido.tick2second(max(0.0, tick - previous_tick), tpb, previous_tempo)
+
+
+def seconds_to_tick(seconds: float, tpb: int, tempos) -> int:
+    tick = 0
+    previous_tick = 0
+    previous_tempo = tempos[0][1]
+    for change_tick, tempo in tempos:
+        if change_tick <= previous_tick:
+            previous_tempo = tempo
+            continue
+        segment = mido.tick2second(change_tick - previous_tick, tpb, previous_tempo)
+        if seconds < segment:
+            break
+        seconds -= segment
+        tick = change_tick
+        previous_tick = change_tick
+        previous_tempo = tempo
+    return int(round(tick + mido.second2tick(seconds, tpb, previous_tempo)))
+
+
+def collect_notes(mid: mido.MidiFile):
+    """返回 [(track_index, start_seconds, end_seconds)]，用于求位移。"""
+    tempos = tempo_map(mid)
+    tpb = mid.ticks_per_beat
+    notes = []
+    for track in mid.tracks:
+        tick = 0
+        open_notes = {}
+        for message in track:
+            tick += message.time
+            if message.type == "note_on" and message.velocity > 0:
+                open_notes.setdefault((message.channel, message.note), []).append(tick)
+            elif message.type in ("note_off",) or (message.type == "note_on" and message.velocity == 0):
+                key = (message.channel, message.note)
+                if open_notes.get(key):
+                    start = open_notes[key].pop(0)
+                    notes.append((tick_to_seconds(start, tpb, tempos), tick_to_seconds(tick, tpb, tempos)))
+    return notes
+
+
+def polyphony(notes) -> int:
+    events = []
+    for start, end in notes:
+        events.append((start, 1))
+        events.append((max(start + 1e-4, end), -1))
+    events.sort(key=lambda item: (item[0], item[1]))
+    current = maximum = 0
+    for _, delta in events:
+        current += delta
+        maximum = max(maximum, current)
+    return maximum
+
+
+def grid_fit(onsets, bpm: float, tolerance: float = 0.05) -> float:
+    """音符起点落在 1/16 网格 ±tolerance 秒内的比例（判断是否恒定速度）。"""
+    if not onsets or not bpm:
+        return 0.0
+    step = 60.0 / bpm / 4.0
+    residuals = [abs(value / step - round(value / step)) * step for value in onsets]
+    return sum(1 for value in residuals if value <= tolerance) / len(residuals)
+
+
+def tempo_stats(tempos) -> tuple[float, float]:
+    bpms = [60_000_000 / tempo for _, tempo in tempos]
+    median = float(np.median(bpms))
+    spread = float(np.percentile(bpms, 75) - np.percentile(bpms, 25))
+    return median, spread / median if median else 0.0
+
+
+# ---------------------------------------------------------------------------
+# 重写 MIDI
+# ---------------------------------------------------------------------------
+
+def rewrite(mid_path: Path, shift_seconds: float, bpm: float | None):
+    mid = mido.MidiFile(str(mid_path))
+    tpb = mid.ticks_per_beat
+    old_tempos = tempo_map(mid)
+    notes = collect_notes(mid)
+    poly = polyphony(notes)
+    median_bpm, variation = tempo_stats(old_tempos)
+    fit = grid_fit([start + shift_seconds for start, _ in notes], bpm or 0.0)
+
+    placeholder = all(abs(tempo - 500000) <= 1 for _, tempo in old_tempos)
+    # 只在「速度是 120 占位或速度图明显抖动」且「音符高度贴合恒定 1/16 网格」时平滑：
+    # 真正的变速曲（比如 138→80→85）网格贴合度会很低，不会被误伤。
+    tempo_fixed = bool(
+        bpm and fit >= 0.85
+        and (abs(bpm - 120.0) > 1.0 if placeholder else variation > 0.03)
+    )
+    new_tempos = [(0, mido.bpm2tempo(bpm))] if tempo_fixed else old_tempos
+    signature = (4, 4)
+    for track in mid.tracks:
+        for message in track:
+            if message.type == "time_signature":
+                signature = (message.numerator, message.denominator)
+                break
+
+    # 先把每个事件换成（秒，消息）的绝对时间；非音符事件也要跟着走，避免歌词/标记错位。
+    rebuilt = []
+    for track_index, track in enumerate(mid.tracks):
+        tick = 0
+        events = []
+        for message in track:
+            tick += message.time
+            seconds = tick_to_seconds(tick, tpb, old_tempos)
+            if message.type == "set_tempo" and tempo_fixed:
+                continue
+            if message.type == "time_signature" and tempo_fixed:
+                continue
+            if message.type == "end_of_track":
+                continue
+            if message.type in ("note_on", "note_off") or (
+                    message.type == "note_on" and message.velocity == 0):
+                events.append((seconds, 1, message))
+            else:
+                events.append((seconds, 0, message))
+        rebuilt.append(events)
+
+    new_tracks = []
+    clamped = 0
+    for track_index, events in enumerate(rebuilt):
+        messages = []
+        if track_index == 0 and tempo_fixed:
+            messages.append((0, mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(bpm), time=0)))
+            messages.append((0, mido.MetaMessage(
+                "time_signature", numerator=signature[0], denominator=signature[1], time=0)))
+        events.sort(key=lambda item: (item[0], item[1]))
+        for seconds, _, message in events:
+            if message.type in ("note_on", "note_off"):
+                if seconds + shift_seconds < 0:
+                    clamped += 1
+                target = max(0.0, seconds + shift_seconds)
+            else:
+                target = max(0.0, seconds)
+            new_tick = seconds_to_tick(target, tpb, new_tempos)
+            messages.append((new_tick, message))
+        # 同 tick 的顺序：元事件 → note_off → note_on，避免零长度重叠。
+        messages.sort(key=lambda item: (
+            item[0],
+            0 if item[1].type not in ("note_on", "note_off") else (1 if item[1].type == "note_off" else 2),
+        ))
+        track_out = mido.MidiTrack()
+        last_tick = 0
+        for new_tick, message in messages:
+            message.time = max(0, new_tick - last_tick)
+            last_tick = max(last_tick, new_tick)
+            track_out.append(message)
+        track_out.append(mido.MetaMessage("end_of_track", time=0))
+        new_tracks.append(track_out)
+
+    mid.tracks = new_tracks
+    mid.save(str(mid_path))
+    return {
+        "alignmentSeconds": shift_seconds,
+        "tempoFixed": tempo_fixed,
+        "bpm": round(bpm, 2) if tempo_fixed else None,
+        "tempoMedian": round(median_bpm, 2),
+        "tempoVariation": round(variation, 4),
+        "gridFit": round(fit, 4),
+        "notes": len(notes),
+        "polyphonic": poly,
+        "clamped": clamped,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 命令行
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["tempo", "refine"])
+    parser.add_argument("wav")
+    parser.add_argument("midi", nargs="?")
+    parser.add_argument("--bpm", type=float, default=None)
+    args = parser.parse_args()
+
+    if args.mode == "tempo":
+        print(json.dumps({"ok": True, "bpm": estimate_bpm(Path(args.wav))}, ensure_ascii=False))
+        return 0
+
+    if not args.midi:
+        print(json.dumps({"ok": False, "skipped": "refine 需要 MIDI 路径"}, ensure_ascii=False))
+        return 0
+
+    wav = Path(args.wav)
+    midi = Path(args.midi)
+    mid = mido.MidiFile(str(midi))
+    notes = collect_notes(mid)
+    envelope = onset_envelope(wav)
+    shift, confident = estimate_shift([start for start, _ in notes], envelope)
+    if not confident:
+        shift = 0.0
+    bpm = args.bpm if args.bpm and 40 <= args.bpm <= 240 else None
+    if bpm is None:
+        try:
+            bpm = estimate_bpm(wav)
+        except Exception:
+            bpm = None
+    result = rewrite(midi, shift, bpm)
+    result.update({"ok": True, "confident": confident, "polyphonic": polyphony(notes)})
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

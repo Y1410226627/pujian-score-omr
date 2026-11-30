@@ -20,7 +20,7 @@ import {
 
 // 页面代码版本（与页脚「版本」一致）。服务端 /api/version 会读同一个字符串并比对：
 // 如果浏览器里跑的是旧缓存代码，界面会明确提示「按 Ctrl+F5 刷新」，避免用旧版本识别后误判结果。
-const APP_BUILD = "2026-12-01·听歌制谱";
+const APP_BUILD = "2026-12-01·听歌制谱校准";
 
 const byId = (id) => document.getElementById(id);
 const els = {
@@ -423,9 +423,11 @@ function updateRecognitionBanner() {
     els.recognitionSource.textContent = "AI 听歌转写初稿";
     const info = state.audioInfo || (state.midiInfo && state.midiInfo.provenance) || {};
     const partCount = state.scoreInfo?.partNames?.length || 0;
+    const calibration = audioCalibrationText(info.calibration);
     els.recognitionDetail.textContent =
-      `${state.notes.length} 个音符 · ${info.model || "small"} 模型 · ${partCount} 个声部 · `
-      + "AI 转写可能有错音/漏音，请对照原曲校对；可导出 MusicXML 继续修改";
+      `${state.notes.length} 个音符 · ${info.model || "medium"} 模型 · ${partCount} 个声部`
+      + (calibration ? ` · ${calibration}` : "")
+      + " · AI 转写可能有错音/漏音，请对照原曲校对；可导出 MusicXML 继续修改";
   } else if (state.recognitionSource === "midi") {
     banner.className = "recognition-banner is-file";
     els.recognitionSource.textContent = "MIDI 文件（自动转谱）";
@@ -846,7 +848,9 @@ async function loadMidiBytes(bytes, title, token, options = {}) {
   const trackCount = meta.pitchedTracks ?? meta.tracks;
   if (source === "audio") {
     const provenance = options.provenance || {};
-    els.fileInfo.textContent = `音频转谱 · ${provenance.model || "small"} 模型 · ${trackCount} 条轨道 → ${meta.parts} 个声部 / ${noteCount} 个音符`;
+    const calibration = audioCalibrationText(provenance.calibration);
+    els.fileInfo.textContent = `音频转谱 · ${provenance.model || "medium"} 模型 · ${trackCount} 条轨道 → ${meta.parts} 个声部 / ${noteCount} 个音符`
+      + (calibration ? ` · ${calibration}` : "");
   } else {
     els.fileInfo.textContent = `MIDI 文件 · ${formatSize(options.fileSize || bytes.length)} · ${trackCount} 条轨道 → ${meta.parts} 个声部 / ${noteCount} 个音符`;
   }
@@ -1055,6 +1059,18 @@ async function reloadMidiGrouping(mode) {
 
 const AUDIO_MAX_BYTES = 120 * 1024 * 1024;
 
+/** 自动校准结果 → 一句人话（没有校准时返回空字符串）。 */
+function audioCalibrationText(calibration) {
+  if (!calibration || !calibration.available) return "";
+  const parts = [];
+  if (calibration.aligned && Number.isFinite(Number(calibration.alignmentSeconds))) {
+    const shift = Number(calibration.alignmentSeconds);
+    parts.push(`时间轴${shift < 0 ? "前移" : "后移"} ${Math.abs(shift).toFixed(2)} 秒`);
+  }
+  if (calibration.tempoFixed && calibration.bpm) parts.push(`${calibration.bpm} BPM`);
+  return parts.length ? `已自动校准 ${parts.join(" · ")}` : "";
+}
+
 /** 更新音频进度条：progress 为 null 时只显示文字（引擎没给百分比就不伪造）。 */
 function setAudioProgress(text, progress) {
   if (!els.audioProgress) return;
@@ -1085,7 +1101,12 @@ async function refreshAudioEngineStatus() {
       return;
     }
     const engineName = status.engine === "mock" ? "测试引擎（mock）" : status.engine;
-    els.audioEngineHint.textContent = `引擎：${engineName} ${status.version || ""} · 模型 ${status.model || "small"} · ffmpeg ${status.ffmpegAvailable ? "可用" : "缺失"}`;
+    const refineText = status.engine === "mock"
+      ? "" : ` · 自动校准${status.refineAvailable ? "可用" : "不可用"}`;
+    const models = (Array.isArray(status.models) ? status.models : [])
+      .filter((name) => name === "small" || name === "medium");
+    const modelText = models.length ? models.join(" / ") : (status.model || "small");
+    els.audioEngineHint.textContent = `引擎：${engineName} ${status.version || ""} · 可选模型 ${modelText} · ffmpeg ${status.ffmpegAvailable ? "可用" : "缺失"}${refineText}`;
     els.audioEngineHint.classList.remove("is-warning");
   } catch {
     els.audioEngineHint.textContent = "听歌制谱服务未就绪（服务端可能还是旧版本，请重启谱见）。";
@@ -1122,6 +1143,7 @@ async function loadAudioScore(jobId, job, token) {
   const provenance = {
     jobId, model: job.model, noteCount: job.noteCount, trackCount: job.trackCount,
     partial: job.partial, warnings: (job.report && job.report.warnings) || [],
+    calibration: job.calibration || null,
   };
   state.audioInfo = { title, ...provenance };
   // 占位 File：若用户之后切换「MIDI 声部整理」，reloadMidiGrouping 走内存字节，不读盘。
@@ -1135,7 +1157,12 @@ async function loadAudioScore(jobId, job, token) {
   });
   if (token !== state.loadToken) return;
   const partCount = (state.scoreInfo && state.scoreInfo.partNames && state.scoreInfo.partNames.length) || 0;
-  els.fileInfo.textContent = `音频转谱 · ${job.model || "small"} 模型 · ${job.trackCount || "?"} 条轨道 → ${partCount} 个声部 / ${job.noteCount || "?"} 个音符${job.partial ? "（预览片段）" : ""}`;
+  const calibration = audioCalibrationText(job.calibration);
+  els.fileInfo.textContent = `音频转谱 · ${job.model || "medium"} 模型 · ${job.trackCount || "?"} 条轨道 → ${partCount} 个声部 / ${job.noteCount || "?"} 个音符`
+    + (calibration ? ` · ${calibration}` : "")
+    + (job.partial ? "（预览片段）" : "");
+  const fallback = (provenance.warnings || []).find((warning) => String(warning).includes("自动改用"));
+  if (fallback) showToast(`提示：${fallback}`);
 }
 
 /** 取消音频任务：DELETE 让服务端停掉子进程，并让轮询立刻退出。 */

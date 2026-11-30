@@ -135,8 +135,10 @@ Windows 的 `Program Files / Program Files (x86) / LOCALAPPDATA` 下的 MuseScor
 # 1) 建独立音频环境（ASCII 路径，避免 PyTorch 在中文路径下 DLL 失败）
 powershell -ExecutionPolicy Bypass -File tools\install-audio-engine.ps1
 
-# 2) 去 HuggingFace 登录并接受 MuScriptor 条款（模型是 gated）
+# 2) 去 HuggingFace 登录并接受 MuScriptor 条款（模型是 gated，每个档位分开授权）
 #    https://huggingface.co/MuScriptor/muscriptor-small
+#    默认的 medium 还要单独申请（需要仓库所有者批准）：
+#    https://huggingface.co/MuScriptor/muscriptor-medium
 #    然后：D:\pujian-audio\venv\Scripts\hf.exe auth login
 
 # 3) 自检
@@ -145,20 +147,24 @@ powershell -ExecutionPolicy Bypass -File tools\check-audio-engine.ps1
 
 - 引擎代码 MIT，模型权重 **CC BY-NC 4.0（仅非商用）**；权重不随仓库分发。
 - 没装引擎时入口仍可见，但会提示安装步骤，不会白屏或报错。
-- 第一次转写会自动下载 small 权重（约 393 MB）。
+- 第一次转写会自动下载对应权重（small 约 393 MB，medium 约 1.17 GB）。
+- 安装脚本会一并装上 `librosa` / `mido`，用于**自动校准时间轴和速度**（不装则不做校准，转写照常可用）。
 
 ### 使用
 
 1. 左侧「听歌制谱 · 实验」→「从音频制谱…」；
-2. 建议先选「只转写前 30 秒」看效果，满意再做整首；
-3. 完成后用「MIDI 声部整理」切换**合并版 / 分声部 / 原始逐轨**；
-4. 导出 MusicXML 在 MuseScore 里改，或导出 PDF 打印。
+2. 模型默认 **medium（最准）**；未授权会自动退回 small 并提示；
+3. 建议先选「只转写前 30 秒」看效果，满意再做整首；
+4. 完成后界面会写「已自动校准 时间轴前移 0.33 秒 · 147.66 BPM」这类结果；
+5. 用「MIDI 声部整理」切换**合并版 / 分声部 / 原始逐轨**；
+6. 导出 MusicXML 在 MuseScore 里改，或导出 PDF 打印。
 
 ### 边界
 
 - **不能从合唱混音里自动拆 S/A/T/B**：请每个声部分别录音/分别文件，逐条转写。
-- 实测（本机 CPU，small）：30 秒约 **19 秒**出谱；bass 分轨 note F1 **0.82**，人声分轨 **0.24**
-  （模型起音系统性偏晚约 0.3 秒，对齐后 0.66）——**人声必须逐句校对**，不要把「能转」当「能用」。
+- 实测（本机 CPU，small，v1.1 自动校准后）：30 秒约 **28 秒**出谱；bass 分轨 note F1 **0.926**，
+  人声分轨 **0.664**（校准前 0.241）——**人声仍需逐句校对**，不要把「能转」当「能用」。
+- 自动校准只修时间轴和速度，**不改音高**；音高误差 ±1–3 半音在合成人声上仍会出现。
 - CPU 转写较慢；同一时刻只跑一首；产物保留 6 小时。
 - 音频与产物只在本机，`/api/audio/*` 只监听 127.0.0.1；`.cache/audio` 不会被静态文件服务暴露。
 - 详细实现、接口、实测数字与排错见 [docs-听歌制谱-20261201.md](docs-听歌制谱-20261201.md)。

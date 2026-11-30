@@ -687,6 +687,7 @@ def audio_job_payload(job):
         stage_text = {
             "preparing": "正在准备音频",
             "transcribing": "正在转写",
+            "calibrating": "正在校准时间轴与速度",
             "finalizing": "正在收尾",
         }.get(job.get("stage"), "正在转写")
         payload["message"] = "{}（已用 {} 分 {} 秒）".format(stage_text, elapsed // 60, elapsed % 60)
@@ -694,9 +695,11 @@ def audio_job_payload(job):
     report = job.get("report") or {}
     if report:
         outputs = report.get("outputs") or {}
+        payload["model"] = report.get("model") or payload["model"]
         payload["engine"] = report.get("engine") or ""
         payload["noteCount"] = int(outputs.get("noteCount") or 0)
         payload["trackCount"] = len(outputs.get("tracks") or [])
+        payload["calibration"] = report.get("calibration") or {}
         payload["report"] = {
             "warnings": report.get("warnings") or [],
             "timing": report.get("timing") or {},
@@ -737,10 +740,19 @@ def run_audio_job(job_id):
                 return
             job["stage"] = "transcribing"
 
+    def on_stage(stage):
+        with AUDIO_JOB_LOCK:
+            job["stage"] = stage
+            job["message"] = {
+                "calibrating": "正在校准时间轴与速度…",
+                "finalizing": "正在收尾…",
+            }.get(stage, job.get("message") or "")
+
     try:
         options = dict(job.get("options") or {})
         options["title"] = job.get("title") or ""
         options["should_cancel"] = lambda: bool(job.get("cancelRequested"))
+        options["on_stage"] = on_stage
         report = audio_score.transcribe(job["dir"], job["dir"] / job["inputName"],
                                         options, log, progress)
         with AUDIO_JOB_LOCK:

@@ -168,6 +168,68 @@ def find_ffprobe() -> str | None:
     return None
 
 
+def _has_audio_post(python: str) -> bool:
+    """音频环境里是否装了自动校准依赖（torchcrepe/librosa/mido/soundfile）。"""
+    key = "post|" + str(python)
+    cached = _IMPORT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        process = subprocess.run(
+            [str(python), "-c",
+             "import importlib.util as u, sys; "
+             "sys.exit(0 if all(u.find_spec(m) for m in "
+             "('librosa','mido','soundfile','torchaudio')) else 1)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=30, check=False,
+        )
+        ok = process.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    _IMPORT_CACHE[key] = ok
+    return ok
+
+
+def run_audio_post(python: str, mode: str, wav: Path, midi: Path | None = None,
+                   bpm: float | None = None, log=None, timeout: int = 900) -> dict | None:
+    """跑音频后处理（tempo/refine）。失败只记录，不影响转写结果。"""
+    script = APP_DIR / "tools" / "audio_post.py"
+    if not script.is_file():
+        return None
+    command = [str(python), str(script), mode, str(wav)]
+    if midi is not None:
+        command.append(str(midi))
+    if bpm:
+        command.extend(["--bpm", str(bpm)])
+    log = log or (lambda message: None)
+    try:
+        process = subprocess.run(
+            command, cwd=str(APP_DIR), stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log("音频后处理失败：{!r}".format(error))
+        return None
+    output = (process.stdout or b"").decode("utf-8", errors="replace").strip()
+    if output:
+        log(output[-1200:])
+    if process.returncode != 0:
+        log("音频后处理退出码 {}".format(process.returncode))
+        return None
+    for line in reversed(output.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            result = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if result.get("skipped"):
+            log("音频后处理跳过：{}".format(result["skipped"]))
+        return result
+    return None
+
+
 def _muscriptor_version(python: str) -> str:
     cached = _VERSION_CACHE.get(python)
     if cached is not None:
@@ -211,6 +273,7 @@ def probe_engine(force: bool = False) -> dict:
         "models": list(MODEL_CHOICES),
         "python": "",
         "ffmpegAvailable": bool(ffmpeg),
+        "refineAvailable": False,
         "reason": "",
     }
 
@@ -244,6 +307,7 @@ def probe_engine(force: bool = False) -> dict:
                 "available": bool(ffmpeg),
                 "engine": "muscriptor",
                 "version": _muscriptor_version(python),
+                "refineAvailable": _has_audio_post(python),
                 "reason": "" if ffmpeg else "找到 MuScriptor，但未找到 ffmpeg：请安装 ffmpeg 或设置 FFMPEG_EXECUTABLE。",
             })
         else:
@@ -330,9 +394,11 @@ def _tail(text: str, limit: int = 400) -> str:
 def run_muscriptor(python: str, wav: Path, out_mid: Path, model: str, log, progress=None,
                    timeout: int = AUDIO_TIMEOUT_SECONDS, should_cancel=None) -> None:
     """调用 MuScriptor 的 MIDI 模式（不依赖 MuseScore，失败点最少）。"""
+    # 不传 --quantize：实测在清唱/单声部上节拍网格不可靠，量化反而降低准确率；
+    # 时间对齐与速度平滑由 tools/audio_post.py 在转写后统一处理。
     command = [
         python, "-m", "muscriptor", "transcribe", str(wav),
-        "--format", "midi", "--quantize", "--model", model, "--output", str(out_mid),
+        "--format", "midi", "--model", model, "--output", str(out_mid),
     ]
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
@@ -398,7 +464,8 @@ def run_muscriptor(python: str, wav: Path, out_mid: Path, model: str, log, progr
         if any(hint in lowered for hint in _AUTH_HINTS):
             raise AudioEngineError(
                 "engine-auth",
-                "模型未授权：请先在 HuggingFace 登录并接受 MuScriptor 模型条款，再在音频环境里执行 hf auth login。",
+                "模型未授权：请先在 HuggingFace 登录并接受该模型的条款"
+                "（small/medium/large 的授权是分开的），再在音频环境里执行 hf auth login。",
                 tail,
             )
         raise AudioEngineError(
@@ -826,6 +893,7 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
     started_text = time.strftime("%Y-%m-%d %H:%M:%S")
     mode = engine_mode()
     should_cancel = options.get("should_cancel") or (lambda: False)
+    on_stage = options.get("on_stage") or (lambda stage: None)
     if should_cancel():
         raise AudioCancelled("用户取消")
     out_mid = job_dir / "score.mid"
@@ -833,6 +901,11 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
     if seconds:
         warnings.append(f"这是预览：只转写了前 {int(seconds)} 秒。")
     duration = 0.0
+    final_model = "mock" if mode == "mock" else model
+    calibration = {"available": False}
+    python = None
+    post_available = False
+    bpm_estimate = None
 
     if mode == "mock":
         log("mock 引擎：跳过音频解码与模型推理，写入固定 MIDI。")
@@ -841,6 +914,7 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
         make_mock_midi(out_mid, options.get("title") or "Mock")
         if progress:
             progress(0.9)
+        calibration = {"available": False, "mock": True}
     else:
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
@@ -858,23 +932,73 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
         if should_cancel():
             raise AudioCancelled("用户取消")
         log(f"音频已规范化：{duration:.1f} 秒")
+        python = find_audio_python()
+        post_available = bool(python and _has_audio_post(python))
+        if python and post_available:
+            tempo_info = run_audio_post(python, "tempo", wav_path, log=log, timeout=300)
+            if tempo_info and tempo_info.get("ok"):
+                bpm_estimate = tempo_info.get("bpm")
+                log("测到速度：{} BPM".format(bpm_estimate))
         if mode == "external":
             template = (os.environ.get("PUJIAN_AUDIO_EXTERNAL_CMD") or "").strip()
             if not template:
                 raise AudioEngineError("engine-missing", "未配置 PUJIAN_AUDIO_EXTERNAL_CMD。")
             run_external(template, wav_path, out_mid, model, log, timeout=timeout)
         else:
-            python = find_audio_python()
             if not python:
                 raise AudioEngineError(
                     "engine-missing",
                     "未安装听歌制谱引擎：请运行 tools\\install-audio-engine.ps1，"
                     "并在 HuggingFace 接受 MuScriptor 模型条款后完成登录。",
                 )
-            run_muscriptor(python, wav_path, out_mid, model, log, progress, timeout=timeout,
-                           should_cancel=should_cancel)
+            # 质量优先：默认 medium；未授权/不可用时自动退回 small，并在报告里如实写明。
+            attempts = [model] + [item for item in ("medium", "small") if item != model]
+            for index, attempt in enumerate(attempts):
+                try:
+                    run_muscriptor(python, wav_path, out_mid, attempt, log, progress,
+                                   timeout=timeout, should_cancel=should_cancel)
+                    final_model = attempt
+                    break
+                except AudioEngineError as error:
+                    if error.code == "engine-auth" and index + 1 < len(attempts):
+                        next_model = attempts[index + 1]
+                        message = f"模型 {attempt} 未授权或不可用，自动改用 {next_model}（精度略低）。"
+                        log(message)
+                        warnings.append(message)
+                        continue
+                    raise
 
     validate_midi(out_mid)
+    if mode != "mock" and python and post_available:
+        on_stage("calibrating")
+        log("正在校准时间轴与速度…")
+        post = run_audio_post(python, "refine", wav_path, out_mid, bpm=bpm_estimate, log=log)
+        if post and post.get("ok"):
+            shift = float(post.get("alignmentSeconds") or 0.0)
+            calibration = {
+                "available": True,
+                "alignmentSeconds": round(shift, 3),
+                "aligned": abs(shift) >= 0.02,
+                "tempoFixed": bool(post.get("tempoFixed")),
+                "bpm": post.get("bpm") or (round(bpm_estimate, 2) if bpm_estimate else None),
+                "tempoMedian": post.get("tempoMedian"),
+                "gridFit": post.get("gridFit"),
+                "notes": post.get("notes"),
+                "polyphonic": post.get("polyphonic"),
+                "clamped": post.get("clamped"),
+            }
+            if calibration["aligned"]:
+                direction = "前移" if shift < 0 else "后移"
+                warnings.append("已自动校准时间轴：整体{} {:.2f} 秒，让音符起音对齐原音频。".format(
+                    direction, abs(shift)))
+                log("自动校准：时间轴{} {:.3f} 秒".format(direction, abs(shift)))
+            if calibration["tempoFixed"]:
+                warnings.append("已按 {} BPM 重排小节（引擎检测的速度有抖动）。".format(calibration["bpm"]))
+                log("自动校准：速度改为 {} BPM".format(calibration["bpm"]))
+        else:
+            warnings.append("自动校准未运行：结果没有做时间轴/速度修正（不影响试听与导出）。")
+            log("自动校准未运行，保留原始 MIDI。")
+    on_stage("finalizing")
     try:
         rewrite_track_names(out_mid)
     except Exception as error:  # noqa: BLE001 - 汉化失败不影响转写结果
@@ -885,7 +1009,7 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
     report = {
         "engine": mode,
         "version": probe_engine().get("version") if mode != "mock" else "test",
-        "model": "mock" if mode == "mock" else model,
+        "model": final_model,
         "input": {
             "filename": options.get("title") or audio_path.name,
             "duration": duration,
@@ -902,6 +1026,7 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
             "startedAt": started_text,
             "elapsed": round(time.time() - started_at, 2),
         },
+        "calibration": calibration,
         "warnings": warnings,
     }
     (job_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")

@@ -129,6 +129,8 @@ test("听歌制谱接口契约（mock 引擎）：上传→轮询→产物→校
     assert.ok(job.trackCount >= 2, "mock 应至少两条有音符的轨道");
     assert.ok(Array.isArray(job.report.warnings) && job.report.warnings.length > 0,
       "必须明确告诉用户这是 AI 初稿");
+    assert.equal(job.calibration && job.calibration.mock, true,
+      "mock 任务应明确标注「未做自动校准」，不能让界面误以为已校准");
 
     const midiResponse = await fetch(`${server.url}api/audio/jobs/${submit.body.jobId}/artifacts/score.mid`);
     assert.equal(midiResponse.status, 200);
@@ -141,6 +143,7 @@ test("听歌制谱接口契约（mock 引擎）：上传→轮询→产物→校
     assert.equal(reportResponse.status, 200);
     const report = await reportResponse.json();
     assert.equal(report.engine, "mock");
+    assert.equal(report.calibration && report.calibration.mock, true);
     assert.equal(report.outputs.midi, "score.mid");
     assert.ok(report.outputs.tracks.some((track) => track.name === "人声"));
     assert.ok(report.outputs.tracks.some((track) => track.name === "钢琴"));
