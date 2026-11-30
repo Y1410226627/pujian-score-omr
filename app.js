@@ -20,7 +20,7 @@ import {
 
 // 页面代码版本（与页脚「版本」一致）。服务端 /api/version 会读同一个字符串并比对：
 // 如果浏览器里跑的是旧缓存代码，界面会明确提示「按 Ctrl+F5 刷新」，避免用旧版本识别后误判结果。
-const APP_BUILD = "2026-11-11·阿卡贝拉分谱";
+const APP_BUILD = "2026-12-01·听歌制谱";
 
 const byId = (id) => document.getElementById(id);
 const els = {
@@ -64,6 +64,13 @@ const els = {
   layerToolbar: byId("layerToolbar"), addLayerPart: byId("addLayerPart"),
   addLayerBatch: byId("addLayerBatch"), layerBatchCount: byId("layerBatchCount"),
   addLayerEcho: byId("addLayerEcho"), addLayerLower: byId("addLayerLower"),
+  // 听歌制谱（音频 → 多轨 MIDI）：入口、选项、进度与取消。
+  audioScoreEntry: byId("audioScoreEntry"), audioScoreButton: byId("audioScoreButton"),
+  audioInput: byId("audioInput"), audioOptions: byId("audioOptions"),
+  audioModelSelect: byId("audioModelSelect"), audioSecondsInput: byId("audioSecondsInput"),
+  audioEngineHint: byId("audioEngineHint"), audioProgress: byId("audioProgress"),
+  audioProgressBar: byId("audioProgressBar"), audioProgressLabel: byId("audioProgressLabel"),
+  audioCancelButton: byId("audioCancelButton"),
 };
 const state = {
   file: null, objectUrl: null, pdf: null, pageNumber: 1, pageCount: 1, notes: [], scoreInfo: null,
@@ -73,6 +80,8 @@ const state = {
   midiInfo: null,
   // MIDI 声部整理方式：auto=自动合并重复/和声（默认）/ melody=只保留主旋律 / tracks=一条轨道一个声部
   midiGrouping: "auto",
+  // 听歌制谱：引擎状态（/api/audio/status）与当前音频任务（jobId/模型/轨道数…）。
+  audioEngine: null, audioInfo: null, audioJobId: null,
   recognized: false, isPlaying: false, audio: null, sources: new Set(), timers: [], toastTimer: null,
   // 令牌机制：文件加载 / 识别 / PDF 渲染各自带序号，只有最后一次发起的操作才允许改界面，
   // 避免"识别中切换文件""连点翻页"这类竞态把旧结果写回界面。
@@ -330,6 +339,8 @@ function clearScore() {
   state.expectedParts = [];
   state.expectedPartsSource = null;
   state.midiInfo = null;
+  state.audioInfo = null;
+  state.audioJobId = null;
   if (els.midiExportGroup) els.midiExportGroup.hidden = true;
   if (els.midiGroupingRow) els.midiGroupingRow.hidden = true;
   if (els.transposeInput) els.transposeInput.value = "0";
@@ -407,6 +418,14 @@ function updateRecognitionBanner() {
     banner.className = "recognition-banner is-file";
     els.recognitionSource.textContent = "来自文件的结构化乐谱";
     els.recognitionDetail.textContent = `${state.notes.length} 个音符 · 音高与时值直接读取自 MusicXML，未经过图像识别`;
+  } else if (state.recognitionSource === "audio") {
+    banner.className = "recognition-banner is-engine";
+    els.recognitionSource.textContent = "AI 听歌转写初稿";
+    const info = state.audioInfo || (state.midiInfo && state.midiInfo.provenance) || {};
+    const partCount = state.scoreInfo?.partNames?.length || 0;
+    els.recognitionDetail.textContent =
+      `${state.notes.length} 个音符 · ${info.model || "small"} 模型 · ${partCount} 个声部 · `
+      + "AI 转写可能有错音/漏音，请对照原曲校对；可导出 MusicXML 继续修改";
   } else if (state.recognitionSource === "midi") {
     banner.className = "recognition-banner is-file";
     els.recognitionSource.textContent = "MIDI 文件（自动转谱）";
@@ -663,6 +682,11 @@ async function loadFile(file) {
   const isMusicXml = /\.(musicxml|xml|mxl)$/i.test(lowerName);
   const isMidi = /\.(mid|midi)$/i.test(lowerName);
   const isImage = Boolean(file.type?.startsWith("image/")) || /\.(png|jpe?g|webp|bmp|gif)$/i.test(file.name);
+  const isAudio = Boolean(file.type?.startsWith("audio/")) || /\.(mp3|wav|m4a|flac|ogg|aac|opus|wma|aiff?)$/i.test(lowerName);
+  if (isAudio) {
+    // 音频不走「识别乐谱」这条路：它是另一个入口（听歌制谱），提示一下避免用户以为坏了。
+    return showToast("音频请用左侧「听歌制谱」里的「从音频制谱…」导入。");
+  }
   if (!isPdf && !isImage && !isMusicXml && !isMidi) return showToast("请选择 PDF、图片、MusicXML 或 MIDI 乐谱文件。");
   prepareAudio();          // 声卡初始化要 600ms 左右，趁"载入文件"这段本来就忙的时候做掉
   stopPlayback();
@@ -773,9 +797,25 @@ function findScoreSilenceGaps(notes, totalBeats, minBeats) {
  * 只是少了五线谱预览——这时会明确告诉用户原因，而不是整页报错。
  */
 async function loadMidi(file, token) {
-  const midiModule = await import("./midi.js");
   const bytes = new Uint8Array(await file.arrayBuffer());
   const title = file.name.replace(/\.[^.]+$/, "");
+  return loadMidiBytes(bytes, title, token, {
+    source: "midi", fileName: file.name, fileSize: file.size,
+  });
+}
+
+/**
+ * MIDI 字节 → 界面（MIDI 导入与「听歌制谱」共用）。
+ *
+ * @param {Uint8Array} bytes SMF 字节
+ * @param {string} title 乐谱标题（导出文件名也用它）
+ * @param {number} token loadToken，用于丢弃过期结果
+ * @param {{source?: "midi"|"audio", fileName?: string, fileSize?: number, provenance?: object}} options
+ *        source=audio 时，横幅/文件信息/提示都改用「AI 听歌转写初稿」的说法。
+ */
+async function loadMidiBytes(bytes, title, token, options = {}) {
+  const source = options.source === "audio" ? "audio" : "midi";
+  const midiModule = await import("./midi.js");
   const grouping = normalizeMidiGrouping(state.midiGrouping);
   const { musicxml, meta } = midiModule.midiToMusicXml(bytes, { title, grouping });
   if (token !== state.loadToken) return;
@@ -783,7 +823,7 @@ async function loadMidi(file, token) {
   const xmlFile = new File([musicxml], title + ".musicxml", { type: "application/xml" });
   const scoreInfo = await readMusicXmlFile(xmlFile);
   if (token !== state.loadToken) return;
-  // 原 MIDI 可能有「整段没有音符」的空白（只有人声的 MIDI 里，间奏/伴奏段落本来就没有音符）：
+  // 可能有「整段没有音符」的空白（只有人声的 MIDI / 转写只覆盖了部分段落）：
   // 提前写进警告，试听时听到静音就不会误以为是播放故障。
   const tempoForGaps = Math.max(20, Math.min(320, Number(meta.tempo) || 120));
   const minGapBeats = Math.max(1.5, (1.2 * tempoForGaps) / 60);   // 超过约 1.2 秒才算「一段空白」
@@ -793,15 +833,23 @@ async function loadMidi(file, token) {
     const longest = silenceGaps.slice().sort((left, right) => (right.to - right.from) - (left.to - left.from))
       .slice(0, 3).map(describeGap).join("、");
     scoreInfo.warnings = [...scoreInfo.warnings,
-      `原 MIDI 有 ${silenceGaps.length} 段没有音符的空白，例如 ${longest}——这些段落原文件里没有人声/伴奏（比如间奏），试听时是正常静音，不是播放故障。`];
+      `${source === "audio" ? "转写结果" : "原 MIDI"}有 ${silenceGaps.length} 段没有音符的空白，例如 ${longest}——这些段落本来就没有人声/伴奏（比如间奏），试听时是正常静音，不是播放故障。`];
   }
   // bytes 留着：用户切换「MIDI 声部整理」方式时要重新转一次谱，不必再读文件。
-  state.midiInfo = { meta, musicxml, title, pdfBytes: null, bytes, grouping, silenceGaps };
+  state.midiInfo = {
+    meta, musicxml, title, pdfBytes: null, bytes, grouping, silenceGaps,
+    source, provenance: options.provenance || null,
+  };
   // 显示「解析回乐谱后的音符数」：MIDI 原始音符与谱面音符会因连音线合并/和弦差异略有出入，
   // 界面统一用与横幅/旋律工作台一致的数字，避免同一个文件出现两个音符数。
   const noteCount = scoreInfo.notes.length;
   const trackCount = meta.pitchedTracks ?? meta.tracks;
-  els.fileInfo.textContent = `MIDI 文件 · ${formatSize(file.size)} · ${trackCount} 条轨道 → ${meta.parts} 个声部 / ${noteCount} 个音符`;
+  if (source === "audio") {
+    const provenance = options.provenance || {};
+    els.fileInfo.textContent = `音频转谱 · ${provenance.model || "small"} 模型 · ${trackCount} 条轨道 → ${meta.parts} 个声部 / ${noteCount} 个音符`;
+  } else {
+    els.fileInfo.textContent = `MIDI 文件 · ${formatSize(options.fileSize || bytes.length)} · ${trackCount} 条轨道 → ${meta.parts} 个声部 / ${noteCount} 个音符`;
+  }
   els.scoreHint.textContent = "正在把 MIDI 排版成五线谱…";
   // 1) 先排版五线谱（可选步骤：本机没有 MuseScore 就跳过，不影响下面的音符/试听）。
   let previewError = "";
@@ -839,7 +887,7 @@ async function loadMidi(file, token) {
     els.canvasWrap.hidden = true;
     els.pageControls.hidden = true;
   }
-  applyScoreInfo(scoreInfo, "midi");
+  applyScoreInfo(scoreInfo, source);
   if (token !== state.loadToken) return;
   updateMidiGroupingUi(meta);
   els.midiExportGroup.hidden = false;
@@ -849,20 +897,30 @@ async function loadMidi(file, token) {
     ? `把当前整理方式（${modeLabel}）的五线谱下载为 PDF；切换下拉后可再导出另一份`
     : "本机没装 MuseScore（或排版失败）时无法导出五线谱 PDF；可先导出 MusicXML 在制谱软件里打开";
   els.recognizeButton.disabled = true;
-  els.recognizeLabel.textContent = "已导入 MIDI";
+  els.recognizeLabel.textContent = source === "audio" ? "已导入音频" : "已导入 MIDI";
   els.pageControls.hidden = !pdfReady || state.pageCount <= 1;
   const keyText = meta.key ? `，调号约 ${meta.key}` : "";
   const timeText = meta.timeSummary ? `，${meta.timeSummary}` : "";
   const groupingText = meta.grouping && meta.grouping.consolidated
     ? `（${trackCount} 条轨道自动整理成 ${meta.parts} 个声部）` : "";
-  // 原 MIDI 里的空白段（间奏/伴奏没有人声）——提前说清楚，别让用户以为播放断了。
+  // 空白段（间奏/伴奏没有人声）——提前说清楚，别让用户以为播放断了。
   const gapText = silenceGaps.length ? ` · 原文件 ${silenceGaps.length} 段空白（试听会静音，非故障）` : "";
+  const sourceHint = source === "audio"
+    ? "AI 听歌转写初稿：可能有错音、漏音或节奏偏差，请对照原曲校对"
+    : "MIDI 不含力度/表情细节，谱面请校对后使用";
   els.scoreHint.textContent = pdfReady
-    ? `${modeLabel}：已排版成 ${state.pageCount} 页五线谱 · ${meta.parts} 个声部 ${noteCount} 个音符${groupingText}${gapText} · ♩=${meta.tempo}${timeText}${keyText}。MIDI 不含力度/表情细节，谱面请校对后使用`
-    : `${meta.parts} 个声部 ${noteCount} 个音符已可试听、可导出 MusicXML；${previewError}，所以暂时不能显示五线谱${gapText}`;
-  showToast(pdfReady
-    ? `已导入 MIDI（${modeLabel}）：${trackCount} 条轨道 → ${meta.parts} 个声部、${noteCount} 个音符，已排版成 ${state.pageCount} 页五线谱。`
-    : `已导入 MIDI（${modeLabel}）：${trackCount} 条轨道 → ${meta.parts} 个声部、${noteCount} 个音符。${previewError ? previewError + "。" : ""}可先试听或导出 MusicXML。`);
+    ? `${modeLabel}：已排版成 ${state.pageCount} 页五线谱 · ${meta.parts} 个声部 ${noteCount} 个音符${groupingText}${gapText} · ♩=${meta.tempo}${timeText}${keyText}。${sourceHint}`
+    : `${meta.parts} 个声部 ${noteCount} 个音符已可试听、可导出 MusicXML；${previewError}，所以暂时不能显示五线谱${gapText}。${sourceHint}`;
+  if (source === "audio") {
+    showToast(pdfReady
+      ? `听歌制谱完成：${trackCount} 条轨道 → ${meta.parts} 个声部、${noteCount} 个音符，已排版成 ${state.pageCount} 页五线谱。请对照原曲校对。`
+      : `听歌制谱完成：${meta.parts} 个声部、${noteCount} 个音符，可先试听或导出 MusicXML。${previewError ? previewError + "。" : ""}`);
+  } else {
+    showToast(pdfReady
+      ? `已导入 MIDI（${modeLabel}）：${trackCount} 条轨道 → ${meta.parts} 个声部、${noteCount} 个音符，已排版成 ${state.pageCount} 页五线谱。`
+      : `已导入 MIDI（${modeLabel}）：${trackCount} 条轨道 → ${meta.parts} 个声部、${noteCount} 个音符。${previewError ? previewError + "。" : ""}可先试听或导出 MusicXML。`);
+  }
+  return { meta, scoreInfo, pdfReady };
 }
 /** MIDI 声部整理方式的显示名（导出文件名里也会带上，方便区分导出的哪一份）。 */
 function midiGroupingLabel(mode, applied) {
@@ -960,8 +1018,10 @@ function updateMidiGroupingUi(meta) {
 }
 /** 用户切换「MIDI 声部整理」方式：重新生成 MusicXML、重新排版（不重新选文件）。 */
 async function reloadMidiGrouping(mode) {
-  if (!state.midiInfo || !state.file) return;
-  const file = state.file;
+  if (!state.midiInfo) return;
+  // 音频结果没有真实 File，但 midiInfo 里有原始字节；两种来源都从内存重转，不再读文件。
+  const info = state.midiInfo;
+  const fileLabel = state.file ? state.file.name : `${info.title}.mid`;
   state.midiGrouping = normalizeMidiGrouping(mode);
   stopPlayback();
   await destroyPdf();
@@ -970,21 +1030,206 @@ async function reloadMidiGrouping(mode) {
   clearScore();
   state.pageNumber = 1;
   state.pageCount = 1;
-  els.fileName.textContent = file.name;
+  els.fileName.textContent = fileLabel;
   els.recognizeButton.disabled = true;
   els.recognizeLabel.textContent = "正在载入…";
   els.pageControls.hidden = true;
   els.scoreHint.textContent = "正在按新的声部整理方式重新排版…";
   try {
-    await loadMidi(file, token);
+    await loadMidiBytes(info.bytes, info.title, token, {
+      source: info.source || "midi",
+      fileName: fileLabel,
+      fileSize: info.bytes.length,
+      provenance: info.provenance || null,
+    });
   } catch (error) {
     if (token !== state.loadToken) return;
     console.error(error);
-    els.recognizeLabel.textContent = "已导入 MIDI";
+    els.recognizeLabel.textContent = info.source === "audio" ? "已导入音频" : "已导入 MIDI";
     els.scoreHint.textContent = "重新整理失败";
     showToast(error.message || "按新的声部整理方式重新排版失败。");
   }
 }
+
+/* ---------------- 听歌制谱（音频 → 多轨 MIDI → 现有 MIDI 管线） ---------------- */
+
+const AUDIO_MAX_BYTES = 120 * 1024 * 1024;
+
+/** 更新音频进度条：progress 为 null 时只显示文字（引擎没给百分比就不伪造）。 */
+function setAudioProgress(text, progress) {
+  if (!els.audioProgress) return;
+  els.audioProgress.hidden = false;
+  if (els.audioProgressLabel) els.audioProgressLabel.textContent = text || "";
+  if (els.audioProgressBar) {
+    const value = Number(progress);
+    if (Number.isFinite(value)) {
+      els.audioProgressBar.style.width = `${Math.round(Math.max(0, Math.min(1, value)) * 100)}%`;
+    } else {
+      // 不确定进度：给一条短条表示「在跑」，不显示假百分比。
+      els.audioProgressBar.style.width = "18%";
+    }
+  }
+}
+
+/** 页面启动时检查一次引擎状态；未安装时给出安装指引，而不是让按钮点了没反应。 */
+async function refreshAudioEngineStatus() {
+  if (!els.audioEngineHint) return;
+  try {
+    const response = await fetch("/api/audio/status");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const status = await response.json();
+    state.audioEngine = status;
+    if (!status.available) {
+      els.audioEngineHint.textContent = status.reason || "本机还没安装听歌制谱引擎，请先运行 tools\\install-audio-engine.ps1。";
+      els.audioEngineHint.classList.add("is-warning");
+      return;
+    }
+    const engineName = status.engine === "mock" ? "测试引擎（mock）" : status.engine;
+    els.audioEngineHint.textContent = `引擎：${engineName} ${status.version || ""} · 模型 ${status.model || "small"} · ffmpeg ${status.ffmpegAvailable ? "可用" : "缺失"}`;
+    els.audioEngineHint.classList.remove("is-warning");
+  } catch {
+    els.audioEngineHint.textContent = "听歌制谱服务未就绪（服务端可能还是旧版本，请重启谱见）。";
+    els.audioEngineHint.classList.add("is-warning");
+  }
+}
+
+/** 轮询任务直到 ready / failed / cancelled。 */
+async function pollAudioJob(jobId, token) {
+  const started = Date.now();
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (token !== state.loadToken) throw new Error("已取消");
+    const response = await fetch(`/api/audio/jobs/${jobId}`);
+    if (!response.ok) throw new Error("任务状态读取失败（任务可能已过期）");
+    const job = await response.json();
+    if (job.state === "ready") return job;
+    if (job.state === "failed") throw new Error((job.error && job.error.message) || "转写失败");
+    if (job.state === "cancelled") throw new Error("已取消");
+    const elapsed = Math.round((Date.now() - started) / 1000);
+    setAudioProgress(job.message || `正在转写…（已用 ${elapsed} 秒）`, job.progress);
+    if (Date.now() - started > 60 * 60 * 1000) throw new Error("等待超时");
+  }
+}
+
+/** 取回转写好的 MIDI，交给现有 loadMidiBytes 全链路。 */
+async function loadAudioScore(jobId, job, token) {
+  const title = (job.title || "听歌制谱").replace(/\.[^.]+$/, "");
+  setAudioProgress("正在取回转写结果…", 1);
+  const response = await fetch(`/api/audio/jobs/${jobId}/artifacts/score.mid`);
+  if (!response.ok) throw new Error("转写完成但取回 MIDI 失败");
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (token !== state.loadToken) return;
+  const provenance = {
+    jobId, model: job.model, noteCount: job.noteCount, trackCount: job.trackCount,
+    partial: job.partial, warnings: (job.report && job.report.warnings) || [],
+  };
+  state.audioInfo = { title, ...provenance };
+  // 占位 File：若用户之后切换「MIDI 声部整理」，reloadMidiGrouping 走内存字节，不读盘。
+  state.file = new File([bytes], `${title}.mid`, { type: "audio/midi" });
+  els.fileName.textContent = title;
+  await loadMidiBytes(bytes, title, token, {
+    source: "audio",
+    fileName: `${title}.mid`,
+    fileSize: bytes.length,
+    provenance,
+  });
+  if (token !== state.loadToken) return;
+  const partCount = (state.scoreInfo && state.scoreInfo.partNames && state.scoreInfo.partNames.length) || 0;
+  els.fileInfo.textContent = `音频转谱 · ${job.model || "small"} 模型 · ${job.trackCount || "?"} 条轨道 → ${partCount} 个声部 / ${job.noteCount || "?"} 个音符${job.partial ? "（预览片段）" : ""}`;
+}
+
+/** 取消音频任务：DELETE 让服务端停掉子进程，并让轮询立刻退出。 */
+async function cancelAudioScore() {
+  const jobId = state.audioJobId;
+  state.audioJobId = null;
+  state.loadToken++;   // 让 startAudioScore 的轮询与收尾全部失效
+  if (jobId) {
+    try {
+      await fetch(`/api/audio/jobs/${jobId}`, { method: "DELETE" });
+    } catch { /* 服务不可达时也要把界面恢复 */ }
+  }
+  els.audioProgress.hidden = true;
+  els.audioCancelButton.hidden = true;
+  els.recognizeLabel.textContent = "已取消";
+  els.scoreHint.textContent = "已取消听歌制谱。";
+  showToast("已取消听歌制谱。");
+}
+
+/** 从音频开始制谱：上传 → 轮询 → 取回 MIDI → 走现有管线。 */
+async function startAudioScore(file) {
+  if (!file) return;
+  if (file.size > AUDIO_MAX_BYTES) return showToast("音频超过 120 MB，请先裁剪成更短的片段。");
+  const engine = state.audioEngine;
+  if (engine && !engine.available) {
+    showToast(engine.reason || "本机还没安装听歌制谱引擎，请先运行 tools\\install-audio-engine.ps1。");
+    els.audioOptions.hidden = false;
+    refreshAudioEngineStatus();
+    return;
+  }
+  const model = (els.audioModelSelect && els.audioModelSelect.value) || "small";
+  const seconds = Number((els.audioSecondsInput && els.audioSecondsInput.value) || 0);
+
+  // 音频走独立的载入流程：先清掉当前乐谱，避免转写完成后残留上一个文件的声部/播放状态。
+  prepareAudio();
+  stopPlayback();
+  await destroyPdf();
+  disposePartBuses();
+  if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
+  const token = ++state.loadToken;
+  state.file = file;
+  state.objectUrl = null;
+  state.pageNumber = 1;
+  state.pageCount = 1;
+  state.image = null;
+  state.lowResPdf = null;
+  state.imageOnlyPdf = false;
+  state.timeSignatureHint = "";
+  state.partOctaves = new Map();
+  state.midiGrouping = "tracks";   // 多乐器先按原始逐轨展示；用户可切 auto/voices
+  if (els.midiGroupingSelect) els.midiGroupingSelect.value = "tracks";
+  clearScore();
+  state.audioInfo = { title: file.name.replace(/\.[^.]+$/, ""), model, partial: seconds > 0 };
+  els.currentFile.hidden = false;
+  els.fileName.textContent = state.audioInfo.title;
+  els.fileInfo.textContent = "音频文件 · " + formatSize(file.size) + " · 正在转写…";
+  els.recognizeButton.disabled = true;
+  els.recognizeLabel.textContent = "正在听歌制谱…";
+  els.pageControls.hidden = true;
+  els.midiExportGroup.hidden = true;
+  els.audioOptions.hidden = false;
+  els.audioCancelButton.hidden = false;
+  setAudioProgress("正在上传到本机引擎…", null);
+  try {
+    const response = await fetch("/api/audio/transcribe", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Audio-Filename": encodeURIComponent(file.name),
+        "X-Audio-Options": JSON.stringify({ model, seconds, instruments: [] }),
+      },
+      body: file,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || `提交失败（HTTP ${response.status}）`);
+    const jobId = payload.jobId;
+    state.audioJobId = jobId;
+    if (token !== state.loadToken) return;
+    const job = await pollAudioJob(jobId, token);
+    if (token !== state.loadToken) return;
+    await loadAudioScore(jobId, job, token);
+  } catch (error) {
+    if (token !== state.loadToken) return;
+    console.info("听歌制谱失败：", error);
+    showToast(`听歌制谱失败：${error.message || error}`);
+    els.recognizeLabel.textContent = "听歌制谱失败";
+    els.scoreHint.textContent = error.message || "听歌制谱失败，请重试。";
+  } finally {
+    els.audioProgress.hidden = true;
+    els.audioCancelButton.hidden = true;
+    if (state.audioJobId) state.audioJobId = null;
+  }
+}
+
 /** 导出文件名：优先用 MIDI 文件名（去掉后缀），清掉文件名非法字符。 */
 function midiExportBaseName() {
   const raw = (state.midiInfo && state.midiInfo.title) || (state.file ? state.file.name.replace(/\.[^.]+$/, "") : "MIDI 导入");
@@ -1411,6 +1656,14 @@ function removeCurrentFile() {
   stopPlayback();
   disposePartBuses();
   state.loadToken++;
+  // 若正在听歌制谱，顺手让服务端取消，避免后台白跑几分钟。
+  if (state.audioJobId) {
+    const jobId = state.audioJobId;
+    state.audioJobId = null;
+    fetch(`/api/audio/jobs/${jobId}`, { method: "DELETE" }).catch(() => {});
+  }
+  if (els.audioProgress) els.audioProgress.hidden = true;
+  if (els.audioCancelButton) els.audioCancelButton.hidden = true;
   destroyPdf();
   if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
   state.file = null;
@@ -7652,6 +7905,27 @@ if (els.midiGroupingSelect) {
     reloadMidiGrouping(els.midiGroupingSelect.value);
   });
 }
+// 听歌制谱：入口只打开文件选择；真正提交在 audioInput 的 change 里。
+if (els.audioScoreButton) {
+  els.audioScoreButton.addEventListener("click", () => {
+    els.audioOptions.hidden = false;
+    const engine = state.audioEngine;
+    if (engine && !engine.available) {
+      showToast(engine.reason || "本机还没安装听歌制谱引擎，请先运行 tools\\install-audio-engine.ps1。");
+      refreshAudioEngineStatus();
+      return;
+    }
+    els.audioInput.click();
+  });
+}
+if (els.audioInput) {
+  els.audioInput.addEventListener("change", async () => {
+    const file = els.audioInput.files && els.audioInput.files[0];
+    els.audioInput.value = "";
+    if (file) await startAudioScore(file);
+  });
+}
+if (els.audioCancelButton) els.audioCancelButton.addEventListener("click", cancelAudioScore);
 els.playButton.addEventListener("click", playMelody);
 els.stopButton.addEventListener("click", stopPlayback);
 els.canvasWrap.addEventListener("click", focusNearestScoreNote);
@@ -7786,8 +8060,11 @@ if (new URLSearchParams(window.location.search).has("debug")) {
       needed: item.neededMidis, samples: item.samples,
     })),
   }),
-  buildVoiceBlock };
+  buildVoiceBlock,
+  // 听歌制谱：e2e 需要直接调这些函数验证「上传→轮询→结果」链路。
+  startAudioScore, cancelAudioScore, refreshAudioEngineStatus, loadAudioScore, pollAudioJob };
 }
 renderNotes();
 refreshEngineStatus();
+refreshAudioEngineStatus();
 

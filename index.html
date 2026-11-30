@@ -64,6 +64,46 @@
             </div>
 
             <div class="divider"></div>
+            <div class="audio-score-entry" id="audioScoreEntry">
+              <div class="settings-heading">
+                <span class="step-label">听歌制谱 · 实验</span>
+                <span class="auto-tag">本地 AI</span>
+              </div>
+              <p class="fine-print">
+                把一首歌（MP3 / WAV / M4A / FLAC）交给本机模型，自动拆出人声 / 钢琴 / 吉他 / 贝斯等声部，
+                转成可编辑的五线谱初稿。AI 转写会有错音，请对照原曲校对。
+              </p>
+              <button class="ghost-button" id="audioScoreButton" type="button">从音频制谱…</button>
+              <input id="audioInput" type="file" hidden
+                     accept=".mp3,.wav,.m4a,.flac,.ogg,.aac,.opus,audio/*" />
+              <div class="audio-options" id="audioOptions" hidden>
+                <label class="field-label" for="audioModelSelect">模型档位</label>
+                <div class="select-wrap">
+                  <select id="audioModelSelect" aria-label="模型档位">
+                    <option value="small" selected>快速 · small（CPU 推荐）</option>
+                    <option value="medium">更准 · medium（慢 2–4 倍）</option>
+                  </select>
+                  <span aria-hidden="true">⌄</span>
+                </div>
+                <label class="field-label" for="audioSecondsInput">快速预览</label>
+                <div class="select-wrap">
+                  <select id="audioSecondsInput" aria-label="只转写前多少秒">
+                    <option value="0" selected>整首</option>
+                    <option value="30">只转写前 30 秒</option>
+                    <option value="60">只转写前 60 秒</option>
+                  </select>
+                  <span aria-hidden="true">⌄</span>
+                </div>
+                <p class="fine-print" id="audioEngineHint">正在检查本机引擎…</p>
+              </div>
+              <div class="recognize-progress" id="audioProgress" hidden>
+                <div class="recognize-progress-track"><span id="audioProgressBar"></span></div>
+                <span class="recognize-progress-label" id="audioProgressLabel"></span>
+              </div>
+              <button class="ghost-button cancel-recognize" id="audioCancelButton" type="button" hidden>取消听歌制谱</button>
+            </div>
+
+            <div class="divider"></div>
             <div class="settings-heading"><span class="step-label">识别设置</span><span class="auto-tag">可随时修改</span></div>
             <label class="field-label" for="clefSelect">谱号</label>
             <div class="select-wrap">
@@ -279,7 +319,7 @@
           </div>
         </section>
       </main>
-      <footer class="footer"><span>谱见 <span class="footer-dot">·</span> 让每张乐谱都能被听见 <span class="app-version" id="appVersion" title="页面版本：如果这里不是最新版本，说明浏览器还在用旧缓存的代码，请按 Ctrl+F5 强制刷新">版本 2026-11-11·阿卡贝拉分谱</span></span><span>识别结果仅供辅助，<a href="符号支持清单.md">查看符号支持范围</a></span></footer>
+      <footer class="footer"><span>谱见 <span class="footer-dot">·</span> 让每张乐谱都能被听见 <span class="app-version" id="appVersion" title="页面版本：如果这里不是最新版本，说明浏览器还在用旧缓存的代码，请按 Ctrl+F5 强制刷新">版本 2026-12-01·听歌制谱</span></span><span>识别结果仅供辅助，<a href="符号支持清单.md">查看符号支持范围</a></span></footer>
       <div class="toast" id="toast" role="status" aria-live="polite"></div>
     </div>
     <script type="module" src="app.js"></script>

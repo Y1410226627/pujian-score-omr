@@ -14,8 +14,11 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import webbrowser
 import zipfile
+
+import audio_score
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -48,6 +51,24 @@ MAX_BATCH_SECONDS = 1200
 # 整本简谱识别：实测约 0.1 秒/页，64 页理论上几秒，给 5 分钟足够。
 MAX_JIANPU_BATCH_SECONDS = 300
 
+# ---- 听歌制谱（音频 → 多轨 MIDI）----
+# 单文件上限 120 MB：一首 5 分钟的无损 WAV 约 50 MB，128kbps MP3 只有约 5 MB；
+# 120 MB 足够覆盖常见场景，又能防止误传超长录音把磁盘写满。
+MAX_AUDIO_BYTES = 120 * 1024 * 1024
+# 产物保留 6 小时（用户可能一边听一边改谱）；过期后由接口请求顺手清理。
+AUDIO_JOB_TTL_SECONDS = 6 * 3600
+AUDIO_JOB_ROOT = PROJECT_DIR / ".cache" / "audio" / "jobs"
+# 同一时刻只跑一首：CPU 推理本来就吃满核心，并发只会让两首都变慢。
+# 用 daemon 线程而不是线程池：用户关掉服务窗口时能立刻退出，
+# 不会被一个正在跑的长任务拖住（子进程由 audio_score.stop_all_processes 统一 kill）。
+AUDIO_JOBS = {}
+AUDIO_JOB_LOCK = threading.Lock()
+# 产物白名单：只允许取这几个名字，其余一律 404（防目录穿越）。
+AUDIO_ARTIFACTS = {
+    "score.mid": "audio/midi",
+    "report.json": "application/json; charset=utf-8",
+}
+
 
 def read_musicxml_from_mxl(mxl_path):
     """从 Audiveris 导出的 .mxl 里取出 MusicXML 文本。
@@ -78,7 +99,8 @@ ALLOWED_SUFFIXES = {
     ".woff2", ".woff", ".ttf", ".otf",
 }
 # 这些目录里含有源码、虚拟环境、模型与依赖，任何情况下都不应通过 HTTP 暴露。
-DENIED_SEGMENTS = {".venv", ".git", "node_modules", "__pycache__", "tests", ".workbuddy-ai", "deliverables"}
+DENIED_SEGMENTS = {".venv", ".venv-audio", ".git", "node_modules", "__pycache__", "tests", ".cache",
+                   ".workbuddy-ai", "deliverables"}
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 def read_tempo_marks_from_pdf(pdf_bytes):
@@ -626,6 +648,353 @@ def jianpu_available():
     ))
 
 
+def cleanup_audio_jobs(now=None):
+    """清理过期任务：产物只保留 6 小时（用户可能边听边改谱），过期删目录、删记录。"""
+    now = time.time() if now is None else now
+    expired = []
+    with AUDIO_JOB_LOCK:
+        for job_id, job in list(AUDIO_JOBS.items()):
+            finished = job.get("finishedAt")
+            if (job.get("state") in ("ready", "failed", "cancelled")
+                    and finished and now - finished > AUDIO_JOB_TTL_SECONDS):
+                expired.append(job)
+    for job in expired:
+        with AUDIO_JOB_LOCK:
+            AUDIO_JOBS.pop(job["id"], None)
+        shutil.rmtree(job["dir"], ignore_errors=True)
+    return len(expired)
+
+
+def audio_job_payload(job):
+    """任务对象 → HTTP 响应体（不包含本机绝对路径）。"""
+    payload = {
+        "jobId": job["id"],
+        "state": job["state"],
+        "stage": job.get("stage") or "",
+        "progress": job.get("progress"),
+        "message": job.get("message") or "",
+        "error": job.get("error"),
+        "createdAt": job.get("createdAt"),
+        "startedAt": job.get("startedAt"),
+        "finishedAt": job.get("finishedAt"),
+        "title": job.get("title") or "",
+        "model": job.get("model") or "small",
+        "partial": bool(job.get("partial")),
+        "seconds": (job.get("options") or {}).get("seconds", 0),
+    }
+    if job["state"] == "running":
+        elapsed = max(0, int(time.time() - (job.get("startedAt") or job.get("createdAt") or time.time())))
+        stage_text = {
+            "preparing": "正在准备音频",
+            "transcribing": "正在转写",
+            "finalizing": "正在收尾",
+        }.get(job.get("stage"), "正在转写")
+        payload["message"] = "{}（已用 {} 分 {} 秒）".format(stage_text, elapsed // 60, elapsed % 60)
+        payload["elapsed"] = elapsed
+    report = job.get("report") or {}
+    if report:
+        outputs = report.get("outputs") or {}
+        payload["engine"] = report.get("engine") or ""
+        payload["noteCount"] = int(outputs.get("noteCount") or 0)
+        payload["trackCount"] = len(outputs.get("tracks") or [])
+        payload["report"] = {
+            "warnings": report.get("warnings") or [],
+            "timing": report.get("timing") or {},
+            "input": report.get("input") or {},
+        }
+    return payload
+
+
+def run_audio_job(job_id):
+    """后台任务：跑一次转写并维护任务状态。异常一律落到任务对象里，不向外抛。"""
+    with AUDIO_JOB_LOCK:
+        job = AUDIO_JOBS.get(job_id)
+    if not job:
+        return
+    log_path = job["dir"] / "job.log"
+    started = time.time()
+    with AUDIO_JOB_LOCK:
+        job.update({"state": "running", "stage": "preparing", "startedAt": started,
+                    "message": "正在准备音频…"})
+
+    def log(message):
+        line = "[{}] {}".format(time.strftime("%H:%M:%S"), str(message).rstrip())
+        lines = job.setdefault("logLines", [])
+        lines.append(line)
+        if len(lines) > 400:
+            del lines[:200]
+        try:
+            with log_path.open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+        except OSError:
+            pass
+
+    def progress(value):
+        with AUDIO_JOB_LOCK:
+            try:
+                job["progress"] = round(max(0.0, min(1.0, float(value))), 3)
+            except (TypeError, ValueError):
+                return
+            job["stage"] = "transcribing"
+
+    try:
+        options = dict(job.get("options") or {})
+        options["title"] = job.get("title") or ""
+        options["should_cancel"] = lambda: bool(job.get("cancelRequested"))
+        report = audio_score.transcribe(job["dir"], job["dir"] / job["inputName"],
+                                        options, log, progress)
+        with AUDIO_JOB_LOCK:
+            job.update({
+                "state": "ready", "stage": "done", "progress": 1.0,
+                "message": "转写完成", "report": report, "finishedAt": time.time(),
+                "artifacts": sorted(AUDIO_ARTIFACTS.keys()),
+            })
+    except audio_score.AudioCancelled:
+        log("用户取消了这次转写。")
+        with AUDIO_JOB_LOCK:
+            job.update({"state": "cancelled", "stage": "done", "message": "已取消",
+                        "finishedAt": time.time()})
+    except audio_score.AudioEngineError as error:
+        log("[{}] {}".format(error.code, error.detail or error.user_message))
+        with AUDIO_JOB_LOCK:
+            job.update({
+                "state": "failed", "stage": "done", "message": error.user_message,
+                "error": {"code": error.code, "message": error.user_message},
+                "finishedAt": time.time(),
+            })
+    except Exception as error:  # noqa: BLE001 - 后台线程不能把异常抛给服务器
+        log("未知错误：{!r}".format(error))
+        log(traceback.format_exc()[-1200:])
+        with AUDIO_JOB_LOCK:
+            job.update({
+                "state": "failed", "stage": "done",
+                "message": "听歌制谱遇到未知错误，详情见任务日志。",
+                "error": {"code": "engine-failed", "message": "听歌制谱遇到未知错误，详情见任务日志。"},
+                "finishedAt": time.time(),
+            })
+
+
+def submit_audio_job(job_id):
+    """后台跑转写：daemon 线程，服务退出时不阻塞。"""
+    thread = threading.Thread(target=run_audio_job, args=(job_id,),
+                              name="pujian-audio-{}".format(job_id), daemon=True)
+    thread.start()
+
+
+def sanitize_audio_filename(raw):
+    """文件名清洗：去掉路径、控制字符、超长部分，防止逃逸任务目录。"""
+    name = unquote(str(raw or "")).strip().replace("\\", "/")
+    name = Path(name).name
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name).strip()
+    return name[:120] or "audio"
+
+
+def parse_audio_options(raw):
+    """解析 X-Audio-Options；非法 JSON 抛 ValueError（由调用方回 400）。"""
+    payload = json.loads(raw) if raw else {}
+    if not isinstance(payload, dict):
+        raise ValueError("选项必须是 JSON 对象")
+    model = str(payload.get("model") or "small").lower()
+    if model not in audio_score.MODEL_CHOICES:
+        model = audio_score.DEFAULT_MODEL
+    try:
+        seconds = float(payload.get("seconds") or 0)
+    except (TypeError, ValueError):
+        seconds = 0
+    # 预览只允许 15–600 秒；其它值按「整首」处理，避免用户填出奇怪的范围。
+    if seconds and not (15 <= seconds <= 600):
+        seconds = 0
+    instruments = payload.get("instruments") or []
+    if not isinstance(instruments, list):
+        instruments = []
+    return {
+        "model": model,
+        "seconds": seconds,
+        "instruments": [str(item)[:30] for item in instruments[:12]],
+    }
+
+
+def handle_audio_status_request(handler):
+    """GET /api/audio/status：引擎/ffmpeg/MuseScore 是否就绪。"""
+    cleanup_audio_jobs()
+    status = audio_score.probe_engine()
+    status["musescoreAvailable"] = find_musescore() is not None
+    status["ffmpegAvailable"] = bool(audio_score.find_ffmpeg())
+    handler.send_json(200, status)
+
+
+def handle_audio_transcribe_request(handler):
+    """POST /api/audio/transcribe：收原始音频字节，建任务，交给单线程池。"""
+    content_type = handler.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    if content_type not in ("application/octet-stream",) and not content_type.startswith("audio/"):
+        handler.close_connection = True
+        handler.send_json(415, {"error": "听歌制谱只接收音频文件（MP3/WAV/M4A/FLAC 等）。",
+                                "code": "audio-format"})
+        return
+    try:
+        length = int(handler.headers.get("Content-Length", "0"))
+    except ValueError:
+        length = 0
+    if length <= 0:
+        handler.close_connection = True
+        handler.send_json(400, {"error": "音频数据为空。", "code": "audio-format"})
+        return
+    if length > MAX_AUDIO_BYTES:
+        handler.close_connection = True
+        handler.send_json(413, {"error": "音频超过 120 MB，请先裁剪成更短的片段。",
+                                "code": "audio-too-large"})
+        return
+    filename = sanitize_audio_filename(handler.headers.get("X-Audio-Filename", ""))
+    suffix = Path(filename).suffix.lower()
+    if suffix not in audio_score.AUDIO_SUFFIXES:
+        handler.close_connection = True
+        handler.send_json(400, {
+            "error": "这个文件看起来不是音频（支持 MP3/WAV/M4A/FLAC/OGG/AAC 等）。",
+            "code": "audio-format",
+        })
+        return
+    try:
+        options = parse_audio_options(handler.headers.get("X-Audio-Options", ""))
+    except (ValueError, TypeError):
+        handler.close_connection = True
+        handler.send_json(400, {"error": "音频选项格式不正确。", "code": "audio-format"})
+        return
+
+    status = audio_score.probe_engine()
+    if not status.get("available"):
+        handler.close_connection = True
+        handler.send_json(503, {
+            "error": status.get("reason") or "听歌制谱引擎还没安装好。",
+            "code": "engine-missing",
+            "reason": "engine-missing",
+        })
+        return
+
+    cleanup_audio_jobs()
+    with AUDIO_JOB_LOCK:
+        busy = any(job.get("state") in ("queued", "running") for job in AUDIO_JOBS.values())
+    if busy:
+        handler.close_connection = True
+        handler.send_json(503, {"error": "已有音频正在转写，请等它完成或先取消。",
+                                "code": "busy", "reason": "busy"})
+        return
+
+    try:
+        audio_bytes = handler.rfile.read(length)
+    except Exception:  # noqa: BLE001
+        handler.send_json(400, {"error": "音频数据未完整接收，请重试。", "code": "audio-format"})
+        return
+    if len(audio_bytes) != length or length < 16:
+        handler.send_json(400, {"error": "音频数据未完整接收，请重试。", "code": "audio-format"})
+        return
+
+    job_id = os.urandom(8).hex()
+    job_dir = AUDIO_JOB_ROOT / job_id
+    try:
+        job_dir.mkdir(parents=True, exist_ok=True)
+        input_name = "input" + suffix
+        (job_dir / input_name).write_bytes(audio_bytes)
+    except OSError as error:
+        print("[audio] 无法创建任务目录：{!r}".format(error))
+        handler.send_json(500, {"error": "本机无法创建音频任务目录，请检查磁盘空间。",
+                                "code": "engine-failed"})
+        return
+
+    job = {
+        "id": job_id,
+        "dir": job_dir,
+        "inputName": input_name,
+        "state": "queued",
+        "stage": "preparing",
+        "progress": None,
+        "message": "排队中…",
+        "error": None,
+        "createdAt": time.time(),
+        "startedAt": None,
+        "finishedAt": None,
+        "options": options,
+        "title": Path(filename).stem or "听歌制谱",
+        "model": options["model"],
+        "partial": bool(options["seconds"]),
+        "cancelRequested": False,
+        "report": None,
+        "logLines": [],
+    }
+    with AUDIO_JOB_LOCK:
+        AUDIO_JOBS[job_id] = job
+    submit_audio_job(job_id)
+    handler.send_json(202, {"jobId": job_id, "state": "queued"})
+
+
+def handle_audio_job_get(handler, route):
+    """GET /api/audio/jobs/<id> 或 /api/audio/jobs/<id>/artifacts/<name>。"""
+    prefix = "/api/audio/jobs/"
+    rest = unquote(route[len(prefix):])
+    parts = [part for part in rest.split("/") if part]
+    cleanup_audio_jobs()
+    if len(parts) == 1:
+        with AUDIO_JOB_LOCK:
+            job = AUDIO_JOBS.get(parts[0])
+        if not job:
+            handler.send_json(404, {"error": "任务不存在或已过期。", "code": "not-found"})
+            return
+        handler.send_json(200, audio_job_payload(job))
+        return
+    if len(parts) == 3 and parts[1] == "artifacts":
+        job_id, name = parts[0], parts[2]
+        if name not in AUDIO_ARTIFACTS:
+            handler.send_json(404, {"error": "没有这个产物。"})
+            return
+        with AUDIO_JOB_LOCK:
+            job = AUDIO_JOBS.get(job_id)
+        if not job:
+            handler.send_json(404, {"error": "任务不存在或已过期。"})
+            return
+        base = job["dir"].resolve()
+        path = (base / name).resolve()
+        # 双重保险：白名单 + resolve 后仍在任务目录内（防 ../ 穿越）。
+        if not path.is_relative_to(base) or not path.is_file():
+            handler.send_json(404, {"error": "产物还没生成。"})
+            return
+        try:
+            data = path.read_bytes()
+        except OSError:
+            handler.send_json(500, {"error": "产物读取失败，请重试。"})
+            return
+        handler.send_response(200)
+        handler.send_header("Content-Type", AUDIO_ARTIFACTS[name])
+        handler.send_header("Content-Length", str(len(data)))
+        handler.send_header("Content-Disposition", 'inline; filename="{}"'.format(name))
+        handler.send_header("Cache-Control", "no-store")
+        handler.end_headers()
+        handler.wfile.write(data)
+        return
+    handler.send_error(404)
+
+
+def handle_audio_job_delete(handler, route):
+    """DELETE /api/audio/jobs/<id>：运行中的任务标记取消，已完成的任务立刻删目录。"""
+    prefix = "/api/audio/jobs/"
+    rest = unquote(route[len(prefix):])
+    parts = [part for part in rest.split("/") if part]
+    if len(parts) != 1:
+        handler.send_error(404)
+        return
+    with AUDIO_JOB_LOCK:
+        job = AUDIO_JOBS.get(parts[0])
+        if job and job.get("state") in ("queued", "running"):
+            job["cancelRequested"] = True
+            handler.send_json(200, {"ok": True, "state": "cancelling"})
+            return
+        if job:
+            AUDIO_JOBS.pop(parts[0], None)
+    if not job:
+        handler.send_json(404, {"error": "任务不存在或已过期。"})
+        return
+    shutil.rmtree(job["dir"], ignore_errors=True)
+    handler.send_json(200, {"ok": True, "state": "cancelled"})
+
+
 class ProjectHandler(SimpleHTTPRequestHandler):
     # HTTP/1.1 + keep-alive：浏览器复用连接，音源几百个请求不用逐个新建 TCP（实测明显更快）。
     protocol_version = "HTTP/1.1"
@@ -709,6 +1078,17 @@ class ProjectHandler(SimpleHTTPRequestHandler):
             # 不一致就提示「按 Ctrl+F5 刷新」——避免用户拿着旧缓存页面判断「怎么还是不准」。
             self.send_json(200, {"build": read_app_build()})
             return
+        route = self.path.split("?", 1)[0]
+        if route == "/api/audio/status" or route.startswith("/api/audio/jobs/"):
+            # 音频任务含用户上传的内容与产物路径：GET 也要求 Host 必须是本机。
+            if not self.host_is_allowed():
+                self.send_error(403, "Forbidden")
+                return
+            if route == "/api/audio/status":
+                handle_audio_status_request(self)
+            else:
+                handle_audio_job_get(self, route)
+            return
         if not self.path_is_servable():
             self.send_error(404, "Not Found")
             return
@@ -722,6 +1102,16 @@ class ProjectHandler(SimpleHTTPRequestHandler):
             self.send_error(404, "Not Found")
             return
         super().do_HEAD()
+
+    def do_DELETE(self):
+        if not self.host_is_allowed():
+            self.send_error(403, "Forbidden")
+            return
+        route = self.path.split("?", 1)[0]
+        if route.startswith("/api/audio/jobs/"):
+            handle_audio_job_delete(self, route)
+            return
+        self.send_error(404)
 
     def list_directory(self, path):
         # 关闭目录列表：目录请求一律 404，不暴露项目结构。
@@ -774,6 +1164,9 @@ class ProjectHandler(SimpleHTTPRequestHandler):
             return
         if route == "/api/score/to-pdf":
             handle_score_to_pdf_request(self)
+            return
+        if route == "/api/audio/transcribe":
+            handle_audio_transcribe_request(self)
             return
         if route == "/api/jianpu/recognize":
             self.handle_jianpu()
@@ -1346,4 +1739,6 @@ try:
 except KeyboardInterrupt:
     print("\n谱见已停止。")
 finally:
+    # 正在跑的转写子进程不能留下（否则关掉窗口后它还在吃 CPU）。
+    audio_score.stop_all_processes()
     server.server_close()
