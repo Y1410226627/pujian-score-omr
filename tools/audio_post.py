@@ -154,23 +154,100 @@ def seconds_to_tick(seconds: float, tpb: int, tempos) -> int:
 
 
 def collect_notes(mid: mido.MidiFile):
-    """返回 [(track_index, start_seconds, end_seconds)]，用于求位移。"""
+    """返回 [(start_seconds, end_seconds)]，用于求位移。"""
+    return [(note["start"], note["end"]) for note in note_records(mid)]
+
+
+def note_records(mid: mido.MidiFile):
+    """把 MIDI 展开成音符记录（秒）：track/channel/pitch/start/end/velocity。"""
     tempos = tempo_map(mid)
     tpb = mid.ticks_per_beat
-    notes = []
-    for track in mid.tracks:
+    records = []
+    for track_index, track in enumerate(mid.tracks):
         tick = 0
         open_notes = {}
         for message in track:
             tick += message.time
             if message.type == "note_on" and message.velocity > 0:
-                open_notes.setdefault((message.channel, message.note), []).append(tick)
-            elif message.type in ("note_off",) or (message.type == "note_on" and message.velocity == 0):
+                open_notes.setdefault((message.channel, message.note), []).append((tick, message.velocity))
+            elif message.type == "note_off" or (message.type == "note_on" and message.velocity == 0):
                 key = (message.channel, message.note)
                 if open_notes.get(key):
-                    start = open_notes[key].pop(0)
-                    notes.append((tick_to_seconds(start, tpb, tempos), tick_to_seconds(tick, tpb, tempos)))
-    return notes
+                    start, velocity = open_notes[key].pop(0)
+                    records.append({
+                        "track": track_index,
+                        "channel": message.channel,
+                        "pitch": message.note,
+                        "start": tick_to_seconds(start, tpb, tempos),
+                        "end": tick_to_seconds(tick, tpb, tempos),
+                        "velocity": velocity,
+                    })
+    return records
+
+
+def merge_midi(base_path: Path, extra_path: Path, out_path: Path, tolerance: float = 0.1):
+    """把第二份转写的「新增音符」并进第一份，保住第一份的轨道/音色/速度图。
+
+    只在两份都最多一条有音符的轨道时融合；多轨混音直接复制第一份（避免串轨）。
+    """
+    import shutil
+
+    base = mido.MidiFile(str(base_path))
+    extra = mido.MidiFile(str(extra_path))
+    base_notes = note_records(base)
+    extra_notes = note_records(extra)
+    base_tracks = {note["track"] for note in base_notes}
+    extra_tracks = {note["track"] for note in extra_notes}
+    if not base_notes:
+        shutil.copyfile(extra_path, out_path)
+        return {"ok": True, "merged": len(extra_notes), "base": 0, "extra": len(extra_notes)}
+    # 单声部/分轨素材可能被模型拆成两条重叠轨（实测主唱会这样）；
+    # 这种仍可安全融合。真正的多轨混音（>2 条有音符的轨道）不融合，避免串轨。
+    if len(base_tracks) > 2 or len(extra_tracks) > 2:
+        shutil.copyfile(base_path, out_path)
+        return {"ok": True, "skipped": "多轨混音不融合", "merged": 0,
+                "base": len(base_notes), "extra": len(extra_notes)}
+
+    track_index = max(base_tracks, key=lambda index: sum(1 for note in base_notes if note["track"] == index))
+    channel = base_notes[0]["channel"]
+    added = []
+    for note in extra_notes:
+        if not any(item["pitch"] == note["pitch"] and abs(item["start"] - note["start"]) <= tolerance
+                   for item in base_notes):
+            added.append(note)
+    if not added:
+        shutil.copyfile(base_path, out_path)
+        return {"ok": True, "merged": 0, "base": len(base_notes), "extra": len(extra_notes)}
+
+    tempos = tempo_map(base)
+    tpb = base.ticks_per_beat
+    events = []
+    tick = 0
+    for message in base.tracks[track_index]:
+        tick += message.time
+        if message.type == "end_of_track":
+            continue
+        priority = 0 if message.type == "note_off" else (1 if message.type not in ("note_on",) else 2)
+        events.append((tick, priority, message))
+    for note in added:
+        start_tick = seconds_to_tick(note["start"], tpb, tempos)
+        end_tick = max(start_tick + 1, seconds_to_tick(note["end"], tpb, tempos))
+        events.append((start_tick, 2, mido.Message(
+            "note_on", note=note["pitch"], velocity=note["velocity"] or 100, channel=channel, time=0)))
+        events.append((end_tick, 0, mido.Message(
+            "note_off", note=note["pitch"], velocity=0, channel=channel, time=0)))
+
+    events.sort(key=lambda item: (item[0], item[1]))
+    track_out = mido.MidiTrack()
+    last_tick = 0
+    for new_tick, _, message in events:
+        message.time = max(0, new_tick - last_tick)
+        last_tick = max(last_tick, new_tick)
+        track_out.append(message)
+    track_out.append(mido.MetaMessage("end_of_track", time=0))
+    base.tracks[track_index] = track_out
+    base.save(str(out_path))
+    return {"ok": True, "merged": len(added), "base": len(base_notes), "extra": len(extra_notes)}
 
 
 def polyphony(notes) -> int:
@@ -304,14 +381,23 @@ def rewrite(mid_path: Path, shift_seconds: float, bpm: float | None):
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["tempo", "refine"])
+    parser.add_argument("mode", choices=["tempo", "refine", "merge"])
     parser.add_argument("wav")
     parser.add_argument("midi", nargs="?")
     parser.add_argument("--bpm", type=float, default=None)
+    parser.add_argument("--output", default=None)
     args = parser.parse_args()
 
     if args.mode == "tempo":
         print(json.dumps({"ok": True, "bpm": estimate_bpm(Path(args.wav))}, ensure_ascii=False))
+        return 0
+
+    if args.mode == "merge":
+        if not args.midi or not args.output:
+            print(json.dumps({"ok": False, "skipped": "merge 需要 base/extra/--output"}, ensure_ascii=False))
+            return 0
+        result = merge_midi(Path(args.wav), Path(args.midi), Path(args.output))
+        print(json.dumps(result, ensure_ascii=False))
         return 0
 
     if not args.midi:

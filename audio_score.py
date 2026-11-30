@@ -31,7 +31,7 @@ from pathlib import Path
 APP_DIR = Path(__file__).resolve().parent
 
 # MuScriptor 的模型档位（small 是 CPU 默认；large 不建议 CPU 用，接口层也允许传）。
-MODEL_CHOICES = ("small", "medium", "large")
+MODEL_CHOICES = ("small", "medium", "large", "ensemble")
 DEFAULT_MODEL = "small"
 
 # 允许上传的音频后缀。真实格式由 ffmpeg 判断，这里先卡一道，避免把明显不是音频的文件写进任务目录。
@@ -191,8 +191,9 @@ def _has_audio_post(python: str) -> bool:
 
 
 def run_audio_post(python: str, mode: str, wav: Path, midi: Path | None = None,
-                   bpm: float | None = None, log=None, timeout: int = 900) -> dict | None:
-    """跑音频后处理（tempo/refine）。失败只记录，不影响转写结果。"""
+                   bpm: float | None = None, output: Path | None = None,
+                   log=None, timeout: int = 900) -> dict | None:
+    """跑音频后处理（tempo/refine/merge）。失败只记录，不影响转写结果。"""
     script = APP_DIR / "tools" / "audio_post.py"
     if not script.is_file():
         return None
@@ -201,6 +202,8 @@ def run_audio_post(python: str, mode: str, wav: Path, midi: Path | None = None,
         command.append(str(midi))
     if bpm:
         command.extend(["--bpm", str(bpm)])
+    if output is not None:
+        command.extend(["--output", str(output)])
     log = log or (lambda message: None)
     try:
         process = subprocess.run(
@@ -228,6 +231,41 @@ def run_audio_post(python: str, mode: str, wav: Path, midi: Path | None = None,
             log("音频后处理跳过：{}".format(result["skipped"]))
         return result
     return None
+
+
+def calibration_from_post(post: dict | None, bpm_estimate: float | None) -> dict:
+    """后处理结果 → report.calibration（统一字段，前端直接用）。"""
+    if not (post and post.get("ok")):
+        return {"available": False}
+    shift = float(post.get("alignmentSeconds") or 0.0)
+    return {
+        "available": True,
+        "alignmentSeconds": round(shift, 3),
+        "aligned": abs(shift) >= 0.02,
+        "tempoFixed": bool(post.get("tempoFixed")),
+        "bpm": post.get("bpm") or (round(bpm_estimate, 2) if bpm_estimate else None),
+        "tempoMedian": post.get("tempoMedian"),
+        "gridFit": post.get("gridFit"),
+        "notes": post.get("notes"),
+        "polyphonic": post.get("polyphonic"),
+        "clamped": post.get("clamped"),
+        "merged": post.get("merged"),
+    }
+
+
+def calibration_warnings(calibration: dict) -> list:
+    """把校准结果翻译成给用户看的中文提示。"""
+    if not calibration.get("available"):
+        return []
+    messages = []
+    shift = float(calibration.get("alignmentSeconds") or 0.0)
+    if calibration.get("aligned"):
+        direction = "前移" if shift < 0 else "后移"
+        messages.append("已自动校准时间轴：整体{} {:.2f} 秒，让音符起音对齐原音频。".format(
+            direction, abs(shift)))
+    if calibration.get("tempoFixed") and calibration.get("bpm"):
+        messages.append("已按 {} BPM 重排小节（引擎检测的速度有抖动）。".format(calibration["bpm"]))
+    return messages
 
 
 def _muscriptor_version(python: str) -> str:
@@ -903,6 +941,7 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
     duration = 0.0
     final_model = "mock" if mode == "mock" else model
     calibration = {"available": False}
+    calibration_done = False
     python = None
     post_available = False
     bpm_estimate = None
@@ -951,50 +990,100 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
                     "未安装听歌制谱引擎：请运行 tools\\install-audio-engine.ps1，"
                     "并在 HuggingFace 接受 MuScriptor 模型条款后完成登录。",
                 )
-            # 质量优先：默认 medium；未授权/不可用时自动退回 small，并在报告里如实写明。
-            attempts = [model] + [item for item in ("medium", "small") if item != model]
-            for index, attempt in enumerate(attempts):
+            if model == "ensemble":
+                # 双模型融合：small 补漏音、medium 补精度；两份各自先校准到同一时间轴再合并。
+                small_mid = job_dir / "score.small.mid"
+                medium_mid = job_dir / "score.medium.mid"
+                small_progress = (lambda value: progress(0.45 * value)) if progress else None
+                medium_progress = (lambda value: progress(0.45 + 0.45 * value)) if progress else None
+                run_muscriptor(python, wav_path, small_mid, "small", log, small_progress,
+                               timeout=timeout, should_cancel=should_cancel)
+                medium_ok = False
                 try:
-                    run_muscriptor(python, wav_path, out_mid, attempt, log, progress,
+                    run_muscriptor(python, wav_path, medium_mid, "medium", log, medium_progress,
                                    timeout=timeout, should_cancel=should_cancel)
-                    final_model = attempt
-                    break
+                    medium_ok = True
                 except AudioEngineError as error:
-                    if error.code == "engine-auth" and index + 1 < len(attempts):
-                        next_model = attempts[index + 1]
-                        message = f"模型 {attempt} 未授权或不可用，自动改用 {next_model}（精度略低）。"
+                    if error.code == "engine-auth":
+                        message = "medium 未获批准，双模型融合已退化为 small。"
                         log(message)
                         warnings.append(message)
-                        continue
-                    raise
+                    else:
+                        raise
+                final_model = "ensemble" if medium_ok else "small"
+                post_small = None
+                post_medium = None
+                if post_available:
+                    on_stage("calibrating")
+                    log("正在校准时间轴与速度…")
+                    post_small = run_audio_post(python, "refine", wav_path, small_mid,
+                                                bpm=bpm_estimate, log=log)
+                    if medium_ok:
+                        post_medium = run_audio_post(python, "refine", wav_path, medium_mid,
+                                                     bpm=bpm_estimate, log=log)
+                    if medium_ok and not (post_small and post_small.get("ok")):
+                        warnings.append("small 校准失败，双模型融合已改用 medium。")
+                        medium_ok = False
+                    if medium_ok and not (post_medium and post_medium.get("ok")):
+                        warnings.append("medium 校准失败，双模型融合已退化为 small。")
+                        medium_ok = False
+                        final_model = "small"
+                merged_notes = 0
+                if medium_ok:
+                    merge = run_audio_post(python, "merge", small_mid, midi=medium_mid,
+                                           output=out_mid, log=log)
+                    if not (merge and merge.get("ok")):
+                        warnings.append("双模型融合未成功，已改用 medium 结果。")
+                        shutil.copyfile(medium_mid, out_mid)
+                        post_small = post_medium or post_small
+                        final_model = "medium"
+                    elif merge.get("skipped"):
+                        shutil.copyfile(medium_mid, out_mid)
+                        final_model = "medium"
+                        warnings.append("多轨混音不做双模型融合，已使用 medium 结果。")
+                    elif merge.get("merged"):
+                        merged_notes = int(merge.get("merged") or 0)
+                        log("双模型融合：新增 {} 个音符".format(merged_notes))
+                        warnings.append("已融合 small + medium 两份转写，共新增 {} 个音符。".format(
+                            merged_notes))
+                else:
+                    shutil.copyfile(small_mid, out_mid)
+                calibration = calibration_from_post(post_medium if final_model == "medium" else post_small,
+                                                    bpm_estimate)
+                if merged_notes:
+                    calibration["mergedNotes"] = merged_notes
+                for message in calibration_warnings(calibration):
+                    warnings.append(message)
+                    log(message)
+                calibration_done = True
+            else:
+                # 质量优先：medium；未授权/不可用时自动退回 small，并在报告里如实写明。
+                attempts = [model] + [item for item in ("medium", "small") if item != model]
+                for index, attempt in enumerate(attempts):
+                    try:
+                        run_muscriptor(python, wav_path, out_mid, attempt, log, progress,
+                                       timeout=timeout, should_cancel=should_cancel)
+                        final_model = attempt
+                        break
+                    except AudioEngineError as error:
+                        if error.code == "engine-auth" and index + 1 < len(attempts):
+                            next_model = attempts[index + 1]
+                            message = f"模型 {attempt} 未授权或不可用，自动改用 {next_model}（精度略低）。"
+                            log(message)
+                            warnings.append(message)
+                            continue
+                        raise
 
     validate_midi(out_mid)
-    if mode != "mock" and python and post_available:
+    if mode != "mock" and python and post_available and not calibration_done:
         on_stage("calibrating")
         log("正在校准时间轴与速度…")
         post = run_audio_post(python, "refine", wav_path, out_mid, bpm=bpm_estimate, log=log)
-        if post and post.get("ok"):
-            shift = float(post.get("alignmentSeconds") or 0.0)
-            calibration = {
-                "available": True,
-                "alignmentSeconds": round(shift, 3),
-                "aligned": abs(shift) >= 0.02,
-                "tempoFixed": bool(post.get("tempoFixed")),
-                "bpm": post.get("bpm") or (round(bpm_estimate, 2) if bpm_estimate else None),
-                "tempoMedian": post.get("tempoMedian"),
-                "gridFit": post.get("gridFit"),
-                "notes": post.get("notes"),
-                "polyphonic": post.get("polyphonic"),
-                "clamped": post.get("clamped"),
-            }
-            if calibration["aligned"]:
-                direction = "前移" if shift < 0 else "后移"
-                warnings.append("已自动校准时间轴：整体{} {:.2f} 秒，让音符起音对齐原音频。".format(
-                    direction, abs(shift)))
-                log("自动校准：时间轴{} {:.3f} 秒".format(direction, abs(shift)))
-            if calibration["tempoFixed"]:
-                warnings.append("已按 {} BPM 重排小节（引擎检测的速度有抖动）。".format(calibration["bpm"]))
-                log("自动校准：速度改为 {} BPM".format(calibration["bpm"]))
+        calibration = calibration_from_post(post, bpm_estimate)
+        if calibration.get("available"):
+            for message in calibration_warnings(calibration):
+                warnings.append(message)
+                log(message)
         else:
             warnings.append("自动校准未运行：结果没有做时间轴/速度修正（不影响试听与导出）。")
             log("自动校准未运行，保留原始 MIDI。")

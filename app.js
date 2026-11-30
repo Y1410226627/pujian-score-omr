@@ -20,7 +20,7 @@ import {
 
 // 页面代码版本（与页脚「版本」一致）。服务端 /api/version 会读同一个字符串并比对：
 // 如果浏览器里跑的是旧缓存代码，界面会明确提示「按 Ctrl+F5 刷新」，避免用旧版本识别后误判结果。
-const APP_BUILD = "2026-12-01·听歌制谱校准";
+const APP_BUILD = "2026-12-01·听歌制谱融合";
 
 const byId = (id) => document.getElementById(id);
 const els = {
@@ -425,7 +425,7 @@ function updateRecognitionBanner() {
     const partCount = state.scoreInfo?.partNames?.length || 0;
     const calibration = audioCalibrationText(info.calibration);
     els.recognitionDetail.textContent =
-      `${state.notes.length} 个音符 · ${info.model || "medium"} 模型 · ${partCount} 个声部`
+      `${state.notes.length} 个音符 · ${audioModelLabel(info.model)} · ${partCount} 个声部`
       + (calibration ? ` · ${calibration}` : "")
       + " · AI 转写可能有错音/漏音，请对照原曲校对；可导出 MusicXML 继续修改";
   } else if (state.recognitionSource === "midi") {
@@ -849,7 +849,7 @@ async function loadMidiBytes(bytes, title, token, options = {}) {
   if (source === "audio") {
     const provenance = options.provenance || {};
     const calibration = audioCalibrationText(provenance.calibration);
-    els.fileInfo.textContent = `音频转谱 · ${provenance.model || "medium"} 模型 · ${trackCount} 条轨道 → ${meta.parts} 个声部 / ${noteCount} 个音符`
+    els.fileInfo.textContent = `音频转谱 · ${audioModelLabel(provenance.model)} · ${trackCount} 条轨道 → ${meta.parts} 个声部 / ${noteCount} 个音符`
       + (calibration ? ` · ${calibration}` : "");
   } else {
     els.fileInfo.textContent = `MIDI 文件 · ${formatSize(options.fileSize || bytes.length)} · ${trackCount} 条轨道 → ${meta.parts} 个声部 / ${noteCount} 个音符`;
@@ -1059,6 +1059,12 @@ async function reloadMidiGrouping(mode) {
 
 const AUDIO_MAX_BYTES = 120 * 1024 * 1024;
 
+/** 模型档位 → 人话（融合模式不是单个模型）。 */
+function audioModelLabel(model) {
+  if (model === "ensemble") return "双模型融合";
+  return `${model || "medium"} 模型`;
+}
+
 /** 自动校准结果 → 一句人话（没有校准时返回空字符串）。 */
 function audioCalibrationText(calibration) {
   if (!calibration || !calibration.available) return "";
@@ -1103,8 +1109,10 @@ async function refreshAudioEngineStatus() {
     const engineName = status.engine === "mock" ? "测试引擎（mock）" : status.engine;
     const refineText = status.engine === "mock"
       ? "" : ` · 自动校准${status.refineAvailable ? "可用" : "不可用"}`;
+    const allowed = new Set(["small", "medium", "ensemble"]);
     const models = (Array.isArray(status.models) ? status.models : [])
-      .filter((name) => name === "small" || name === "medium");
+      .filter((name) => allowed.has(name))
+      .map((name) => (name === "ensemble" ? "融合" : name));
     const modelText = models.length ? models.join(" / ") : (status.model || "small");
     els.audioEngineHint.textContent = `引擎：${engineName} ${status.version || ""} · 可选模型 ${modelText} · ffmpeg ${status.ffmpegAvailable ? "可用" : "缺失"}${refineText}`;
     els.audioEngineHint.classList.remove("is-warning");
@@ -1157,8 +1165,10 @@ async function loadAudioScore(jobId, job, token) {
   });
   if (token !== state.loadToken) return;
   const partCount = (state.scoreInfo && state.scoreInfo.partNames && state.scoreInfo.partNames.length) || 0;
+  // 用谱面解析后的音符数，和横幅/旋律工作台保持一致（MIDI 原始音符与谱面音符可能因连音线合并而差 1）。
+  const noteCount = (state.scoreInfo && state.scoreInfo.notes && state.scoreInfo.notes.length) || job.noteCount || "?";
   const calibration = audioCalibrationText(job.calibration);
-  els.fileInfo.textContent = `音频转谱 · ${job.model || "medium"} 模型 · ${job.trackCount || "?"} 条轨道 → ${partCount} 个声部 / ${job.noteCount || "?"} 个音符`
+  els.fileInfo.textContent = `音频转谱 · ${audioModelLabel(job.model)} · ${job.trackCount || "?"} 条轨道 → ${partCount} 个声部 / ${noteCount} 个音符`
     + (calibration ? ` · ${calibration}` : "")
     + (job.partial ? "（预览片段）" : "");
   const fallback = (provenance.warnings || []).find((warning) => String(warning).includes("自动改用"));
