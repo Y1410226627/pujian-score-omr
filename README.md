@@ -169,6 +169,8 @@ powershell -ExecutionPolicy Bypass -File tools\check-audio-engine.ps1
 - 融合模式约为 small 的 2.5 倍耗时；追求速度可在界面切到 small（30 秒约 28 秒）。
 - CPU 转写较慢；同一时刻只跑一首；产物保留 6 小时。
 - 音频与产物只在本机，`/api/audio/*` 只监听 127.0.0.1；`.cache/audio` 不会被静态文件服务暴露。
+- 外部引擎调研：GitHub 的 SOME（歌声专用）实测 30 秒 F1 **0.772**，低于现有 medium 的 0.871，未采用；
+  MuScriptor large（5.1 GB）待授权后再测。
 - 详细实现、接口、实测数字与排错见 [docs-听歌制谱-20261201.md](docs-听歌制谱-20261201.md)。
 
 
