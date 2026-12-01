@@ -938,6 +938,11 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
     warnings = ["AI 转写初稿，可能有错音、漏音或节奏偏差；请对照原曲校对后再使用。"]
     if seconds:
         warnings.append(f"这是预览：只转写了前 {int(seconds)} 秒。")
+    if model == "ensemble" and seconds:
+        # 30/60 秒短片段实测 medium 比融合更干净（融合会补进一些错误音）。
+        model = "medium"
+        warnings.append("这是预览片段，已自动改用 medium（短片段实测比融合更干净）。")
+        log("预览片段：双模型融合改为 medium。")
     duration = 0.0
     final_model = "mock" if mode == "mock" else model
     calibration = {"available": False}
@@ -1087,6 +1092,19 @@ def transcribe(job_dir, audio_path, options: dict | None = None, log=None, progr
         else:
             warnings.append("自动校准未运行：结果没有做时间轴/速度修正（不影响试听与导出）。")
             log("自动校准未运行，保留原始 MIDI。")
+    if mode != "mock" and python and post_available:
+        # 时值偏长是模型通病（实测中位 1.5–1.7 倍）：缩短并截到下一个音前，减少黏连/重叠。
+        clean_path = job_dir / "score.clean.mid"
+        clean = run_audio_post(python, "clean", out_mid, output=clean_path, log=log)
+        if clean and clean.get("ok"):
+            shutil.copyfile(clean_path, out_mid)
+            calibration["durationCleaned"] = clean.get("notes")
+            calibration["durationScale"] = clean.get("scale")
+            log("已修正时值：{} 个音符，缩短到 {:.0%}".format(
+                clean.get("notes") or 0, float(clean.get("scale") or 0.65)))
+        else:
+            warnings.append("时值修正未运行（不影响音高与节奏）。")
+            log("时值修正未运行，保留原始 MIDI。")
     on_stage("finalizing")
     try:
         rewrite_track_names(out_mid)

@@ -1074,6 +1074,7 @@ function audioCalibrationText(calibration) {
     parts.push(`时间轴${shift < 0 ? "前移" : "后移"} ${Math.abs(shift).toFixed(2)} 秒`);
   }
   if (calibration.tempoFixed && calibration.bpm) parts.push(`${calibration.bpm} BPM`);
+  if (calibration.durationCleaned) parts.push("时值已修正");
   return parts.length ? `已自动校准 ${parts.join(" · ")}` : "";
 }
 
@@ -1173,6 +1174,8 @@ async function loadAudioScore(jobId, job, token) {
     + (job.partial ? "（预览片段）" : "");
   const fallback = (provenance.warnings || []).find((warning) => String(warning).includes("自动改用"));
   if (fallback) showToast(`提示：${fallback}`);
+  const previewNote = (provenance.warnings || []).find((warning) => String(warning).includes("预览片段"));
+  if (previewNote) showToast(`提示：${previewNote}`);
 }
 
 /** 取消音频任务：DELETE 让服务端停掉子进程，并让轮询立刻退出。 */

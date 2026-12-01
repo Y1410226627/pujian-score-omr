@@ -185,6 +185,74 @@ def note_records(mid: mido.MidiFile):
     return records
 
 
+def clean_midi(path: Path, out_path: Path, scale: float = 0.65, gap: float = 0.025):
+    """修正「时值偏长」：缩短到 scale 倍，并截到同轨下一个音起音前 gap 秒。
+
+    逐轨处理：不同乐器的音本来就可以重叠，不会互相截断。
+    """
+    import shutil
+
+    mid = mido.MidiFile(str(path))
+    records = note_records(mid)
+    tracks = {note["track"] for note in records}
+    if not records:
+        shutil.copyfile(path, out_path)
+        return {"ok": True, "skipped": "空谱不改时值", "notes": 0}
+
+    tempos = tempo_map(mid)
+    tpb = mid.ticks_per_beat
+    scaled = 0
+    clipped = 0
+    for track_index in tracks:
+        notes = sorted((note for note in records if note["track"] == track_index),
+                       key=lambda note: note["start"])
+        wanted = []
+        for index, note in enumerate(notes):
+            duration = max(0.05, (note["end"] - note["start"]) * scale)
+            end = note["start"] + duration
+            if index + 1 < len(notes):
+                limit = notes[index + 1]["start"] - gap
+                if end > limit:
+                    end = limit
+                    clipped += 1
+            if end <= note["start"] + 0.01:
+                end = note["start"] + 0.05
+            else:
+                scaled += 1
+            wanted.append((note["start"], end, note["pitch"], note["velocity"], note["channel"]))
+
+        track = mid.tracks[track_index]
+        events = []
+        tick = 0
+        for message in track:
+            tick += message.time
+            if message.type in ("note_on", "note_off"):
+                continue
+            if message.type == "end_of_track":
+                continue
+            events.append((tick, 1 if message.type != "note_on" else 2, message))
+        for start, end, pitch, velocity, channel in wanted:
+            start_tick = seconds_to_tick(start, tpb, tempos)
+            end_tick = max(start_tick + 1, seconds_to_tick(end, tpb, tempos))
+            events.append((start_tick, 2, mido.Message(
+                "note_on", note=pitch, velocity=velocity or 100, channel=channel, time=0)))
+            events.append((end_tick, 0, mido.Message(
+                "note_off", note=pitch, velocity=0, channel=channel, time=0)))
+        events.sort(key=lambda item: (item[0], item[1]))
+        track_out = mido.MidiTrack()
+        last_tick = 0
+        for new_tick, _, message in events:
+            message.time = max(0, new_tick - last_tick)
+            last_tick = max(last_tick, new_tick)
+            track_out.append(message)
+        track_out.append(mido.MetaMessage("end_of_track", time=0))
+        mid.tracks[track_index] = track_out
+
+    mid.save(str(out_path))
+    return {"ok": True, "notes": len(records), "scaled": scaled, "clipped": clipped,
+            "scale": scale, "gap": gap}
+
+
 def merge_midi(base_path: Path, extra_path: Path, out_path: Path, tolerance: float = 0.1):
     """把第二份转写的「新增音符」并进第一份，保住第一份的轨道/音色/速度图。
 
@@ -381,11 +449,13 @@ def rewrite(mid_path: Path, shift_seconds: float, bpm: float | None):
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["tempo", "refine", "merge"])
+    parser.add_argument("mode", choices=["tempo", "refine", "merge", "clean"])
     parser.add_argument("wav")
     parser.add_argument("midi", nargs="?")
     parser.add_argument("--bpm", type=float, default=None)
     parser.add_argument("--output", default=None)
+    parser.add_argument("--scale", type=float, default=0.65)
+    parser.add_argument("--gap", type=float, default=0.025)
     args = parser.parse_args()
 
     if args.mode == "tempo":
@@ -397,6 +467,12 @@ def main() -> int:
             print(json.dumps({"ok": False, "skipped": "merge 需要 base/extra/--output"}, ensure_ascii=False))
             return 0
         result = merge_midi(Path(args.wav), Path(args.midi), Path(args.output))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    if args.mode == "clean":
+        output = Path(args.output) if args.output else Path(args.wav)
+        result = clean_midi(Path(args.wav), output, scale=args.scale, gap=args.gap)
         print(json.dumps(result, ensure_ascii=False))
         return 0
 
